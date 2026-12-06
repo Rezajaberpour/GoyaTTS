@@ -1,0 +1,88 @@
+package com.example.data
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.example.model.AccessibilitySettings
+import com.example.model.ThemePreference
+import com.example.model.TtsEngineMode
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+private val Context.goyaPreferencesStore: DataStore<Preferences> by preferencesDataStore(
+    name = "goya_voice_prefs"
+)
+
+class PreferencesRepository(private val context: Context) {
+
+    private object Keys {
+        val FONT_SCALE = floatPreferencesKey("font_scale")
+        val HIGH_CONTRAST = booleanPreferencesKey("high_contrast")
+        val THEME_PREFERENCE = stringPreferencesKey("theme_preference")
+        val PLAYBACK_SPEED = floatPreferencesKey("playback_speed")
+        val AUTO_READING_AID = booleanPreferencesKey("auto_reading_aid")
+        val HAPTIC_FEEDBACK = booleanPreferencesKey("haptic_feedback")
+        val SELECTED_VOICE = stringPreferencesKey("selected_voice")
+        val SELECTED_STYLE = stringPreferencesKey("selected_style")
+        val ENGINE_MODE = stringPreferencesKey("engine_mode")
+    }
+
+    val settingsFlow: Flow<AccessibilitySettings> = context.goyaPreferencesStore.data.map { prefs ->
+        val themeName = prefs[Keys.THEME_PREFERENCE] ?: ThemePreference.SYSTEM.name
+        val engineName = prefs[Keys.ENGINE_MODE] ?: TtsEngineMode.AUTO_HYBRID.name
+        AccessibilitySettings(
+            fontScale = prefs[Keys.FONT_SCALE] ?: 1.0f,
+            highContrast = prefs[Keys.HIGH_CONTRAST] ?: false,
+            themePreference = ThemePreference.entries.firstOrNull { it.name == themeName }
+                ?: ThemePreference.SYSTEM,
+            playbackSpeed = prefs[Keys.PLAYBACK_SPEED] ?: 1.0f,
+            autoReadingAid = prefs[Keys.AUTO_READING_AID] ?: true,
+            hapticFeedback = prefs[Keys.HAPTIC_FEEDBACK] ?: true,
+            selectedVoiceId = prefs[Keys.SELECTED_VOICE] ?: "Sulafat",
+            selectedStyleId = prefs[Keys.SELECTED_STYLE] ?: "clear_accessible",
+            engineMode = TtsEngineMode.entries.firstOrNull { it.name == engineName }
+                ?: TtsEngineMode.AUTO_HYBRID
+        )
+    }
+
+    suspend fun setFontScale(scale: Float) {
+        context.goyaPreferencesStore.edit { it[Keys.FONT_SCALE] = scale.coerceIn(0.9f, 1.6f) }
+    }
+
+    suspend fun setHighContrast(enabled: Boolean) {
+        context.goyaPreferencesStore.edit { it[Keys.HIGH_CONTRAST] = enabled }
+    }
+
+    suspend fun setThemePreference(preference: ThemePreference) {
+        context.goyaPreferencesStore.edit { it[Keys.THEME_PREFERENCE] = preference.name }
+    }
+
+    suspend fun setPlaybackSpeed(speed: Float) {
+        context.goyaPreferencesStore.edit { it[Keys.PLAYBACK_SPEED] = speed.coerceIn(0.6f, 1.6f) }
+    }
+
+    suspend fun setAutoReadingAid(enabled: Boolean) {
+        context.goyaPreferencesStore.edit { it[Keys.AUTO_READING_AID] = enabled }
+    }
+
+    suspend fun setHapticFeedback(enabled: Boolean) {
+        context.goyaPreferencesStore.edit { it[Keys.HAPTIC_FEEDBACK] = enabled }
+    }
+
+    suspend fun setSelectedVoice(voiceId: String) {
+        context.goyaPreferencesStore.edit { it[Keys.SELECTED_VOICE] = voiceId }
+    }
+
+    suspend fun setSelectedStyle(styleId: String) {
+        context.goyaPreferencesStore.edit { it[Keys.SELECTED_STYLE] = styleId }
+    }
+
+    suspend fun setEngineMode(mode: TtsEngineMode) {
+        context.goyaPreferencesStore.edit { it[Keys.ENGINE_MODE] = mode.name }
+    }
+}

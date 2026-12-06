@@ -1,0 +1,15 @@
+<resources>
+    <string name="app_name">Goya Voice</string>
+    <string name="tts_engine_name">Goya Voice (Persian)</string>
+    <string name="nav_speak">Speak</string>
+    <string name="nav_library">Phrases</string>
+    <string name="nav_accessibility">Access</string>
+    <string name="cd_hero_banner">Persian soundscape decorative banner</string>
+    <string name="cd_speak_button">Speak Persian text aloud</string>
+    <string name="cd_stop_button">Stop speaking</string>
+    <string name="cd_pause_button">Pause playback</string>
+    <string name="cd_resume_button">Resume playback</string>
+    <string name="cd_clear_text">Clear text input</string>
+    <string name="cd_paste_text">Paste from clipboard</string>
+    <string name="cd_reading_aid">Generate pronunciation and meaning guide</string>
+</resources>
