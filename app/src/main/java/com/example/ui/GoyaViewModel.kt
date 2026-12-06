@@ -22,6 +22,9 @@ import com.example.model.ReadingAidInfo
 import com.example.model.SpokenHistoryItem
 import com.example.model.ThemePreference
 import com.example.model.TtsEngineMode
+import com.example.offline.TinyAvaModelManager
+import com.example.offline.TinyAvaModelState
+import com.example.offline.TinyAvaOfflineEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -39,7 +42,8 @@ sealed interface SynthesisUiState {
     data class Ready(val modelUsed: String) : SynthesisUiState
     data class Error(
         val message: String,
-        val showInstallOfflineVoice: Boolean = false
+        val showInstallOfflineVoice: Boolean = false,
+        val showDownloadTinyAva: Boolean = false
     ) : SynthesisUiState
 }
 
@@ -57,6 +61,8 @@ class GoyaViewModel(application: Application) : AndroidViewModel(application) {
     private val audioPlayer = PersianAudioPlayer(application.applicationContext, viewModelScope)
     private val offlineCache = OfflineAudioCache(application.applicationContext)
     private val networkMonitor = NetworkMonitor(application.applicationContext)
+    private val tinyAvaModelManager = TinyAvaModelManager(application.applicationContext)
+    private val tinyAvaEngine = TinyAvaOfflineEngine(tinyAvaModelManager)
 
     val settings: StateFlow<AccessibilitySettings> = preferencesRepository.settingsFlow
         .stateIn(
@@ -67,8 +73,10 @@ class GoyaViewModel(application: Application) : AndroidViewModel(application) {
 
     val playbackState: StateFlow<PlaybackUiState> = audioPlayer.playbackState
     val onDevicePersianAvailable: StateFlow<Boolean> = audioPlayer.onDevicePersianAvailable
+    val canUsePhoneticFallback: StateFlow<Boolean> = audioPlayer.canUsePhoneticFallback
     val activeDeviceEngineName: StateFlow<String?> = audioPlayer.activeDeviceEngineName
     val isOnline: StateFlow<Boolean> = networkMonitor.isOnline
+    val tinyAvaModelState: StateFlow<TinyAvaModelState> = tinyAvaModelManager.state
 
     private val _currentTab = MutableStateFlow(AppTab.SPEAK)
     val currentTab: StateFlow<AppTab> = _currentTab.asStateFlow()
@@ -102,8 +110,11 @@ class GoyaViewModel(application: Application) : AndroidViewModel(application) {
     private val _isGoyaPreferredEngine = MutableStateFlow(checkIsPreferredEngine())
     val isGoyaPreferredEngine: StateFlow<Boolean> = _isGoyaPreferredEngine.asStateFlow()
 
+    private var lastAutoSpokenClipboardText: String? = null
+
     init {
         refreshOfflineCacheState()
+        tinyAvaModelManager.refreshState()
     }
 
     private fun checkIsPreferredEngine(): Boolean {
@@ -138,6 +149,30 @@ class GoyaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun handlePastedText(pastedText: String) {
+        val cleaned = pastedText.trim()
+        if (cleaned.isEmpty()) return
+        _inputText.value = pastedText
+        lastAutoSpokenClipboardText = cleaned
+        if (_synthesisState.value is SynthesisUiState.Error) {
+            _synthesisState.value = SynthesisUiState.Idle
+        }
+        if (settings.value.autoSpeakClipboard) {
+            speakText(cleaned, forceAutoAid = settings.value.autoReadingAid)
+        }
+    }
+
+    fun handleExternalClipboardUpdate(clipText: String?) {
+        if (!settings.value.autoSpeakClipboard) return
+        val cleaned = clipText?.trim().orEmpty()
+        if (cleaned.isEmpty()) return
+        if (cleaned == lastAutoSpokenClipboardText) return
+
+        lastAutoSpokenClipboardText = cleaned
+        _inputText.value = cleaned
+        speakText(cleaned, forceAutoAid = settings.value.autoReadingAid)
+    }
+
     fun clearInputText() {
         _inputText.value = ""
         _readingAidState.value = ReadingAidUiState.Idle
@@ -156,6 +191,36 @@ class GoyaViewModel(application: Application) : AndroidViewModel(application) {
     fun recheckDeviceTts() {
         _isGoyaPreferredEngine.value = checkIsPreferredEngine()
         audioPlayer.recheckOnDeviceTts()
+        tinyAvaModelManager.refreshState()
+    }
+
+    fun downloadTinyAvaModel() {
+        if (!isOnline.value) {
+            _synthesisState.value = SynthesisUiState.Error(
+                message = "برای دریافت فایل مدل آفلاین Tiny-Ava (~۳۴ مگابایت) از Hugging Face به اینترنت نیاز است.",
+                showDownloadTinyAva = false
+            )
+            return
+        }
+        viewModelScope.launch {
+            tinyAvaModelManager.downloadTinyAvaModel {
+                tinyAvaEngine.invalidate()
+            }
+            if (tinyAvaModelManager.isModelReady()) {
+                _synthesisState.value = SynthesisUiState.Ready("Tiny-Ava v2 Offline آماده است")
+            }
+        }
+    }
+
+    fun cancelTinyAvaDownload() {
+        tinyAvaModelManager.cancelDownload()
+    }
+
+    fun deleteTinyAvaModel() {
+        viewModelScope.launch {
+            tinyAvaEngine.invalidate()
+            tinyAvaModelManager.deleteModel()
+        }
     }
 
     fun openPreferredEngineSettings(uiContext: Context) {
@@ -199,12 +264,33 @@ class GoyaViewModel(application: Application) : AndroidViewModel(application) {
         val currentSettings = settings.value
         val voice = GoyaCatalog.voices.firstOrNull { it.id == currentSettings.selectedVoiceId }
             ?: GoyaCatalog.voices.first()
+        val tinyVoice = GoyaCatalog.tinyAvaVoices.firstOrNull { it.id == currentSettings.tinyAvaVoiceId }
+            ?: GoyaCatalog.tinyAvaVoices.first()
         val style = GoyaCatalog.styles.firstOrNull { it.id == currentSettings.selectedStyleId }
             ?: GoyaCatalog.styles.first()
         val online = isOnline.value
 
         viewModelScope.launch {
-            // 1. If user chose explicit Offline Device TTS mode
+            // 1. Explicit Tiny-Ava ONNX offline mode
+            if (currentSettings.engineMode == TtsEngineMode.TINY_AVA_OFFLINE) {
+                if (synthesizeAndPlayTinyAva(cleaned, tinyVoice.id, tinyVoice.displayName, currentSettings.playbackSpeed, forceAutoAid)) {
+                    return@launch
+                }
+                if (tryPlayCachedAudio(cleaned, voice.id, style.id, allowAnyVoice = true, forceAutoAid = forceAutoAid)) {
+                    return@launch
+                }
+                if (trySecondaryOfflineFallback(cleaned, currentSettings, forceAutoAid)) {
+                    return@launch
+                }
+                _synthesisState.value = SynthesisUiState.Error(
+                    message = "مدل آفلاین Tiny-Ava هنوز دانلود نشده است. دکمه دانلود را بزنید تا فایل از Hugging Face روی گوشی ذخیره شود.",
+                    showInstallOfflineVoice = !onDevicePersianAvailable.value,
+                    showDownloadTinyAva = !tinyAvaEngine.isAvailable()
+                )
+                return@launch
+            }
+
+            // 2. Explicit System Device TTS mode
             if (currentSettings.engineMode == TtsEngineMode.ON_DEVICE_TTS) {
                 if (onDevicePersianAvailable.value &&
                     audioPlayer.speakWithOnDeviceTts(cleaned, currentSettings.playbackSpeed)
@@ -213,69 +299,55 @@ class GoyaViewModel(application: Application) : AndroidViewModel(application) {
                     if (forceAutoAid) fetchReadingAid(cleaned)
                     return@launch
                 }
-
-                // Fallback to cached Studio audio if available offline
-                val cachedOffline = offlineCache.findAudio(
-                    text = cleaned,
-                    preferredVoiceId = voice.id,
-                    preferredStyleId = style.id,
-                    allowAnyVoiceFallback = true
-                )
-                if (cachedOffline != null) {
-                    audioPlayer.playWavBytes(
-                        wavBytes = cachedOffline.wavBytes,
-                        speed = currentSettings.playbackSpeed,
-                        engineLabel = "Offline Cache • ${cachedOffline.voiceName}"
-                    )
-                    _synthesisState.value = SynthesisUiState.Ready("Offline • Cached Audio")
+                if (synthesizeAndPlayTinyAva(cleaned, tinyVoice.id, tinyVoice.displayName, currentSettings.playbackSpeed, forceAutoAid)) {
+                    return@launch
+                }
+                if (tryPlayCachedAudio(cleaned, voice.id, style.id, allowAnyVoice = true, forceAutoAid = forceAutoAid)) {
+                    return@launch
+                }
+                if (canUsePhoneticFallback.value &&
+                    audioPlayer.speakPhoneticFallback(PersianOfflinePhonetics.toSpeakablePhonetic(cleaned), currentSettings.playbackSpeed)
+                ) {
+                    _synthesisState.value = SynthesisUiState.Ready("Offline Phonetic • Tiny-Ava توصیه می‌شود")
                     if (forceAutoAid) fetchReadingAid(cleaned)
                     return@launch
                 }
 
                 _synthesisState.value = SynthesisUiState.Error(
-                    message = "بسته صوتی آفلاین فارسی روی دستگاه نصب نیست. می‌توانید صدای فارسی سیستم را نصب کنید یا با اتصال اینترنت آن را ذخیره کنید.",
-                    showInstallOfflineVoice = true
+                    message = "موتور آفلاین روی دستگاه یافت نشد. می‌توانید موتور Tiny-Ava را از Hugging Face دانلود کنید.",
+                    showInstallOfflineVoice = true,
+                    showDownloadTinyAva = !tinyAvaEngine.isAvailable()
                 )
                 return@launch
             }
 
-            // 2. Check persistent offline cache first (exact match online, or any cached voice offline)
-            val cached = offlineCache.findAudio(
-                text = cleaned,
-                preferredVoiceId = voice.id,
-                preferredStyleId = style.id,
-                allowAnyVoiceFallback = !online
-            )
-            if (cached != null) {
-                audioPlayer.playWavBytes(
-                    wavBytes = cached.wavBytes,
-                    speed = currentSettings.playbackSpeed,
-                    engineLabel = "Offline Ready • ${cached.voiceName}"
+            // 3. Check persistent offline cache first (exact match online, or any cached voice offline)
+            if (tryPlayCachedAudio(cleaned, voice.id, style.id, allowAnyVoice = !online, forceAutoAid = forceAutoAid)) {
+                return@launch
+            }
+
+            // 4. If currently offline: Tiny-Ava ONNX -> System fa-IR TTS -> Phonetic Fallback!
+            if (!online) {
+                if (currentSettings.engineMode == TtsEngineMode.AUTO_HYBRID &&
+                    synthesizeAndPlayTinyAva(cleaned, tinyVoice.id, tinyVoice.displayName, currentSettings.playbackSpeed, forceAutoAid)
+                ) {
+                    return@launch
+                }
+                if (currentSettings.engineMode == TtsEngineMode.AUTO_HYBRID &&
+                    trySecondaryOfflineFallback(cleaned, currentSettings, forceAutoAid)
+                ) {
+                    return@launch
+                }
+                _synthesisState.value = SynthesisUiState.Error(
+                    message = "در حالت آفلاین هستید. برای خوانش طبیعی هر متن کپی‌شده بدون اینترنت، موتور آفلاین Tiny-Ava را یک‌بار دانلود کنید.",
+                    showInstallOfflineVoice = !onDevicePersianAvailable.value,
+                    showDownloadTinyAva = !tinyAvaEngine.isAvailable()
                 )
-                _synthesisState.value = SynthesisUiState.Ready("Offline Cached Audio")
                 if (forceAutoAid) fetchReadingAid(cleaned)
                 return@launch
             }
 
-            // 3. If currently offline, try on-device Android TTS (fa-IR) seamlessly in AUTO_HYBRID
-            if (!online) {
-                if (currentSettings.engineMode == TtsEngineMode.AUTO_HYBRID &&
-                    onDevicePersianAvailable.value &&
-                    audioPlayer.speakWithOnDeviceTts(cleaned, currentSettings.playbackSpeed)
-                ) {
-                    _synthesisState.value = SynthesisUiState.Ready("Offline • Device TTS (fa-IR)")
-                    if (forceAutoAid) fetchReadingAid(cleaned)
-                } else {
-                    _synthesisState.value = SynthesisUiState.Error(
-                        message = "در حالت آفلاین هستید و این متن هنوز ذخیره نشده است. برای خواندن متن‌های جدید در حالت آفلاین، بسته صوتی فارسی سیستم را نصب کنید یا جملات را پیش‌تر ذخیره نمایید.",
-                        showInstallOfflineVoice = !onDevicePersianAvailable.value
-                    )
-                    if (forceAutoAid) fetchReadingAid(cleaned)
-                }
-                return@launch
-            }
-
-            // 4. Online synthesis via Gemini 3.8 Flash TTS + save to persistent disk cache
+            // 5. Online synthesis via Gemini 3.8 Flash TTS + save to persistent disk cache
             _synthesisState.value = SynthesisUiState.Loading
             if (forceAutoAid) {
                 fetchReadingAid(cleaned)
@@ -306,30 +378,117 @@ class GoyaViewModel(application: Application) : AndroidViewModel(application) {
                 _synthesisState.value = SynthesisUiState.Ready(result.modelUsed)
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Persian speech synthesis timed out", e)
-                if (tryOfflineDeviceFallback(cleaned)) return@launch
+                if (synthesizeAndPlayTinyAva(cleaned, tinyVoice.id, tinyVoice.displayName, settings.value.playbackSpeed, false)) return@launch
+                if (trySecondaryOfflineFallback(cleaned, settings.value, false)) return@launch
                 _synthesisState.value = SynthesisUiState.Error(
-                    "Speech synthesis timed out. Please retry or use Offline Device TTS.",
-                    showInstallOfflineVoice = !onDevicePersianAvailable.value
+                    "Speech synthesis timed out. Please retry or download Tiny-Ava Offline.",
+                    showInstallOfflineVoice = !onDevicePersianAvailable.value,
+                    showDownloadTinyAva = !tinyAvaEngine.isAvailable()
                 )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Persian speech synthesis failed", e)
-                if (tryOfflineDeviceFallback(cleaned)) return@launch
+                if (synthesizeAndPlayTinyAva(cleaned, tinyVoice.id, tinyVoice.displayName, settings.value.playbackSpeed, false)) return@launch
+                if (trySecondaryOfflineFallback(cleaned, settings.value, false)) return@launch
                 _synthesisState.value = SynthesisUiState.Error(
                     e.localizedMessage ?: "Could not synthesize Persian speech.",
-                    showInstallOfflineVoice = !onDevicePersianAvailable.value
+                    showInstallOfflineVoice = !onDevicePersianAvailable.value,
+                    showDownloadTinyAva = !tinyAvaEngine.isAvailable()
                 )
             }
         }
     }
 
-    private fun tryOfflineDeviceFallback(text: String): Boolean {
-        if (settings.value.engineMode == TtsEngineMode.AUTO_HYBRID &&
-            onDevicePersianAvailable.value &&
-            audioPlayer.speakWithOnDeviceTts(text, settings.value.playbackSpeed)
+    private suspend fun synthesizeAndPlayTinyAva(
+        text: String,
+        voiceId: String,
+        voiceName: String,
+        speed: Float,
+        forceAutoAid: Boolean
+    ): Boolean {
+        if (!tinyAvaEngine.isAvailable()) return false
+        return try {
+            _synthesisState.value = SynthesisUiState.Loading
+            if (forceAutoAid) fetchReadingAid(text)
+            val wavBytes = tinyAvaEngine.synthesizeToWav(
+                text = text,
+                voiceId = voiceId,
+                speed = speed
+            )
+            val durationMs = audioPlayer.estimateWavDurationMs(wavBytes)
+            offlineCache.saveAudio(
+                text = text,
+                voiceId = "tiny_ava_$voiceId",
+                voiceName = "Tiny-Ava • $voiceName",
+                styleId = "offline_onnx",
+                styleLabel = "Offline Neural",
+                wavBytes = wavBytes,
+                durationMs = durationMs
+            )
+            refreshOfflineCacheState()
+
+            audioPlayer.playWavBytes(
+                wavBytes = wavBytes,
+                speed = 1.0f,
+                engineLabel = "Tiny-Ava Offline • $voiceName"
+            )
+            _synthesisState.value = SynthesisUiState.Ready("Tiny-Ava v2 Offline (ONNX)")
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Tiny-Ava ONNX synthesis failed", e)
+            false
+        }
+    }
+
+    private suspend fun tryPlayCachedAudio(
+        cleaned: String,
+        voiceId: String,
+        styleId: String,
+        allowAnyVoice: Boolean,
+        forceAutoAid: Boolean
+    ): Boolean {
+        val cached = offlineCache.findAudio(
+            text = cleaned,
+            preferredVoiceId = voiceId,
+            preferredStyleId = styleId,
+            allowAnyVoiceFallback = allowAnyVoice
+        ) ?: return false
+
+        audioPlayer.playWavBytes(
+            wavBytes = cached.wavBytes,
+            speed = settings.value.playbackSpeed,
+            engineLabel = "Offline Ready • ${cached.voiceName}"
+        )
+        _synthesisState.value = SynthesisUiState.Ready("Offline Cached Audio")
+        if (forceAutoAid) fetchReadingAid(cleaned)
+        return true
+    }
+
+    private fun trySecondaryOfflineFallback(
+        text: String,
+        currentSettings: AccessibilitySettings,
+        forceAutoAid: Boolean
+    ): Boolean {
+        if (onDevicePersianAvailable.value &&
+            audioPlayer.speakWithOnDeviceTts(text, currentSettings.playbackSpeed)
         ) {
-            _synthesisState.value = SynthesisUiState.Ready("Fallback • Device TTS (fa-IR)")
+            _synthesisState.value = SynthesisUiState.Ready("Offline • Device TTS (fa-IR)")
+            if (forceAutoAid) fetchReadingAid(text)
+            return true
+        }
+        if (canUsePhoneticFallback.value &&
+            audioPlayer.speakPhoneticFallback(
+                PersianOfflinePhonetics.toSpeakablePhonetic(text),
+                currentSettings.playbackSpeed
+            )
+        ) {
+            _synthesisState.value = SynthesisUiState.Ready(
+                if (tinyAvaEngine.isAvailable()) "Offline Phonetic" else "Offline Phonetic • Tiny-Ava را دانلود کنید"
+            )
+            if (forceAutoAid) fetchReadingAid(text)
             return true
         }
         return false
@@ -352,29 +511,31 @@ class GoyaViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
-        if (phrase.dialogueLines.size >= 2 && settings.value.engineMode != TtsEngineMode.ON_DEVICE_TTS) {
+        if (phrase.dialogueLines.size >= 2 &&
+            settings.value.engineMode != TtsEngineMode.ON_DEVICE_TTS &&
+            settings.value.engineMode != TtsEngineMode.TINY_AVA_OFFLINE
+        ) {
             viewModelScope.launch {
-                val cached = offlineCache.findAudio(
-                    text = phrase.persianText,
-                    preferredVoiceId = "dialogue_2voice",
-                    preferredStyleId = "dialogue",
-                    allowAnyVoiceFallback = true
-                )
-                if (cached != null) {
-                    audioPlayer.playWavBytes(
-                        wavBytes = cached.wavBytes,
-                        speed = settings.value.playbackSpeed,
-                        engineLabel = "Offline Ready • 2-Voice Dialogue"
+                if (tryPlayCachedAudio(
+                        cleaned = phrase.persianText,
+                        voiceId = "dialogue_2voice",
+                        styleId = "dialogue",
+                        allowAnyVoice = true,
+                        forceAutoAid = false
                     )
-                    _synthesisState.value = SynthesisUiState.Ready("Offline Cached Audio")
+                ) {
                     return@launch
                 }
 
                 if (!isOnline.value) {
-                    if (!tryOfflineDeviceFallback(phrase.persianText)) {
+                    val tinyVoice = GoyaCatalog.tinyAvaVoices.firstOrNull { it.id == settings.value.tinyAvaVoiceId }
+                        ?: GoyaCatalog.tinyAvaVoices.first()
+                    if (!synthesizeAndPlayTinyAva(phrase.persianText, tinyVoice.id, tinyVoice.displayName, settings.value.playbackSpeed, false) &&
+                        !trySecondaryOfflineFallback(phrase.persianText, settings.value, false)
+                    ) {
                         _synthesisState.value = SynthesisUiState.Error(
-                            message = "این گفت‌وگو هنوز برای پخش آفلاین ذخیره نشده است. در زمان اتصال اینترنت «ذخیره آفلاین جملات» را بزنید.",
-                            showInstallOfflineVoice = !onDevicePersianAvailable.value
+                            message = "این گفت‌وگو هنوز برای پخش آفلاین ذخیره نشده است.",
+                            showDownloadTinyAva = !tinyAvaEngine.isAvailable()
                         )
                     }
                     return@launch
@@ -403,14 +564,14 @@ class GoyaViewModel(application: Application) : AndroidViewModel(application) {
                     _synthesisState.value = SynthesisUiState.Ready(result.modelUsed)
                 } catch (e: TimeoutCancellationException) {
                     Log.e(TAG, "Dialogue synthesis timed out", e)
-                    if (!tryOfflineDeviceFallback(phrase.persianText)) {
+                    if (!trySecondaryOfflineFallback(phrase.persianText, settings.value, false)) {
                         _synthesisState.value = SynthesisUiState.Error("Dialogue synthesis timed out.")
                     }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     Log.e(TAG, "Dialogue synthesis failed", e)
-                    if (!tryOfflineDeviceFallback(phrase.persianText)) {
+                    if (!trySecondaryOfflineFallback(phrase.persianText, settings.value, false)) {
                         _synthesisState.value = SynthesisUiState.Error(
                             e.localizedMessage ?: "Could not synthesize dialogue."
                         )
@@ -564,7 +725,6 @@ class GoyaViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
-            // Check bundled phrasebook or disk cache first (works 100% offline)
             val bundled = GoyaCatalog.phrases.firstOrNull { it.persianText.trim() == cleaned }
             if (bundled != null) {
                 _readingAidState.value = ReadingAidUiState.Success(
@@ -584,7 +744,6 @@ class GoyaViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
-            // Offline fallback: deterministic Persian script transliterator
             if (!isOnline.value) {
                 _readingAidState.value = ReadingAidUiState.Success(
                     PersianOfflinePhonetics.buildOfflineReadingAid(cleaned)
@@ -621,7 +780,7 @@ class GoyaViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (!isOnline.value) {
             _synthesisState.value = SynthesisUiState.Error(
-                "AI text adaptation requires internet. You can still type or paste Persian text and speak it offline."
+                "تبدیل هوشمند متن نیاز به اینترنت دارد، اما می‌توانید متن فارسی را مستقیماً به صورت آفلاین بشنوید."
             )
             return
         }
@@ -671,6 +830,10 @@ class GoyaViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { preferencesRepository.setSelectedVoice(voiceId) }
     }
 
+    fun setTinyAvaVoice(voiceId: String) {
+        viewModelScope.launch { preferencesRepository.setTinyAvaVoice(voiceId) }
+    }
+
     fun setStyle(styleId: String) {
         viewModelScope.launch { preferencesRepository.setSelectedStyle(styleId) }
     }
@@ -696,6 +859,13 @@ class GoyaViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { preferencesRepository.setAutoReadingAid(enabled) }
     }
 
+    fun setAutoSpeakClipboard(enabled: Boolean) {
+        if (enabled) {
+            lastAutoSpokenClipboardText = _inputText.value.trim()
+        }
+        viewModelScope.launch { preferencesRepository.setAutoSpeakClipboard(enabled) }
+    }
+
     fun setHapticFeedback(enabled: Boolean) {
         viewModelScope.launch { preferencesRepository.setHapticFeedback(enabled) }
     }
@@ -708,5 +878,6 @@ class GoyaViewModel(application: Application) : AndroidViewModel(application) {
         super.onCleared()
         audioPlayer.release()
         networkMonitor.release()
+        tinyAvaEngine.invalidate()
     }
 }

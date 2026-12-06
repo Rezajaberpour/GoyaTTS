@@ -1,5 +1,7 @@
 package com.example
 
+import android.content.ClipboardManager
+import android.content.Context
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -34,9 +36,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -53,6 +59,7 @@ import com.example.model.AppTab
 import com.example.model.OfflinePackProgress
 import com.example.model.SpokenHistoryItem
 import com.example.model.ThemePreference
+import com.example.offline.TinyAvaModelState
 import com.example.ui.GoyaViewModel
 import com.example.ui.ReadingAidUiState
 import com.example.ui.SynthesisUiState
@@ -62,6 +69,15 @@ import com.example.ui.screens.SpeakScreen
 import com.example.ui.theme.GoyaVoiceTheme
 
 class MainActivity : ComponentActivity() {
+    private var windowFocusTick by mutableIntStateOf(0)
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            windowFocusTick++
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -72,6 +88,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val viewModel: GoyaViewModel = viewModel()
             val settings by viewModel.settings.collectAsStateWithLifecycle()
+            val context = LocalContext.current
 
             val lifecycleOwner = LocalLifecycleOwner.current
             DisposableEffect(lifecycleOwner) {
@@ -82,6 +99,40 @@ class MainActivity : ComponentActivity() {
                 }
                 lifecycleOwner.lifecycle.addObserver(observer)
                 onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+            }
+
+            // Foreground clipboard listener for in-app or foreground copy events
+            DisposableEffect(context, settings.autoSpeakClipboard) {
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val listener = ClipboardManager.OnPrimaryClipChangedListener {
+                    if (settings.autoSpeakClipboard) {
+                        val clip = clipboard?.primaryClip
+                        val text = clip?.takeIf { it.itemCount > 0 }
+                            ?.getItemAt(0)
+                            ?.coerceToText(context)
+                            ?.toString()
+                        viewModel.handleExternalClipboardUpdate(text)
+                    }
+                }
+                if (settings.autoSpeakClipboard) {
+                    clipboard?.addPrimaryClipChangedListener(listener)
+                }
+                onDispose {
+                    clipboard?.removePrimaryClipChangedListener(listener)
+                }
+            }
+
+            // On Android 10+, clipboard is accessible once the app regains window focus
+            LaunchedEffect(windowFocusTick, settings.autoSpeakClipboard) {
+                if (settings.autoSpeakClipboard && windowFocusTick > 0) {
+                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    val clip = clipboard?.primaryClip
+                    val text = clip?.takeIf { it.itemCount > 0 }
+                        ?.getItemAt(0)
+                        ?.coerceToText(context)
+                        ?.toString()
+                    viewModel.handleExternalClipboardUpdate(text)
+                }
             }
 
             val isDark = when (settings.themePreference) {
@@ -123,6 +174,7 @@ fun GoyaVoiceApp(viewModel: GoyaViewModel) {
     val onDevicePersianAvailable by viewModel.onDevicePersianAvailable.collectAsStateWithLifecycle()
     val activeDeviceEngineName by viewModel.activeDeviceEngineName.collectAsStateWithLifecycle()
     val isGoyaPreferredEngine by viewModel.isGoyaPreferredEngine.collectAsStateWithLifecycle()
+    val tinyAvaModelState by viewModel.tinyAvaModelState.collectAsStateWithLifecycle()
 
     if (currentTab != AppTab.SPEAK) {
         BackHandler {
@@ -166,6 +218,7 @@ fun GoyaVoiceApp(viewModel: GoyaViewModel) {
                             inputText = inputText,
                             settings = settings,
                             isOnline = isOnline,
+                            tinyAvaModelState = tinyAvaModelState,
                             cachedTexts = cachedTexts,
                             cacheStats = cacheStats,
                             offlinePackProgress = offlinePackProgress,
@@ -178,7 +231,7 @@ fun GoyaVoiceApp(viewModel: GoyaViewModel) {
                             activeDeviceEngineName = activeDeviceEngineName,
                             isGoyaPreferredEngine = isGoyaPreferredEngine,
                             viewModel = viewModel,
-                            modifier = Modifier.widthIn(max = 760.dp)
+                            modifier = Modifier.widthIn(max = 1040.dp)
                         )
                     }
                 }
@@ -206,6 +259,7 @@ fun GoyaVoiceApp(viewModel: GoyaViewModel) {
                     inputText = inputText,
                     settings = settings,
                     isOnline = isOnline,
+                    tinyAvaModelState = tinyAvaModelState,
                     cachedTexts = cachedTexts,
                     cacheStats = cacheStats,
                     offlinePackProgress = offlinePackProgress,
@@ -233,6 +287,7 @@ private fun GoyaTabContent(
     inputText: String,
     settings: AccessibilitySettings,
     isOnline: Boolean,
+    tinyAvaModelState: TinyAvaModelState,
     cachedTexts: Set<String>,
     cacheStats: CacheStats,
     offlinePackProgress: OfflinePackProgress,
@@ -258,6 +313,7 @@ private fun GoyaTabContent(
                 settings = settings,
                 isOnline = isOnline,
                 onDevicePersianAvailable = onDevicePersianAvailable,
+                tinyAvaModelState = tinyAvaModelState,
                 cachedTexts = cachedTexts,
                 synthesisState = synthesisState,
                 readingAidState = readingAidState,
@@ -265,16 +321,22 @@ private fun GoyaTabContent(
                 isTransformingText = isTransformingText,
                 history = history,
                 onTextChanged = viewModel::updateInputText,
+                onPasteText = viewModel::handlePastedText,
                 onClearText = viewModel::clearInputText,
                 onSpeakClick = viewModel::speakCurrentText,
                 onTogglePauseResume = viewModel::togglePauseResume,
                 onStopPlayback = viewModel::stopPlayback,
                 onSpeedSelected = viewModel::setPlaybackSpeed,
                 onVoiceSelected = viewModel::setVoice,
+                onTinyAvaVoiceSelected = viewModel::setTinyAvaVoice,
                 onStyleSelected = viewModel::setStyle,
+                onAutoSpeakClipboardChanged = viewModel::setAutoSpeakClipboard,
                 onFetchReadingAid = { viewModel.fetchReadingAid() },
                 onTransformToPersian = viewModel::transformInputToPersian,
                 onReplayHistory = viewModel::replayHistoryItem,
+                onDownloadTinyAva = viewModel::downloadTinyAvaModel,
+                onCancelTinyAvaDownload = viewModel::cancelTinyAvaDownload,
+                onDeleteTinyAva = viewModel::deleteTinyAvaModel,
                 onInstallOfflineVoice = viewModel::installOfflinePersianVoice,
                 onDismissError = viewModel::dismissError
             )
@@ -283,6 +345,7 @@ private fun GoyaTabContent(
                 highContrast = settings.highContrast,
                 hapticFeedback = settings.hapticFeedback,
                 isOnline = isOnline,
+                tinyAvaInstalled = tinyAvaModelState.isInstalled,
                 onDevicePersianAvailable = onDevicePersianAvailable,
                 cachedTexts = cachedTexts,
                 offlinePackProgress = offlinePackProgress,
@@ -294,17 +357,24 @@ private fun GoyaTabContent(
 
             AppTab.ACCESSIBILITY -> AccessibilityScreen(
                 settings = settings,
+                isOnline = isOnline,
                 isGoyaPreferredEngine = isGoyaPreferredEngine,
                 onDevicePersianAvailable = onDevicePersianAvailable,
                 activeDeviceEngineName = activeDeviceEngineName,
+                tinyAvaModelState = tinyAvaModelState,
                 cacheStats = cacheStats,
                 onFontScaleChanged = viewModel::setFontScale,
                 onHighContrastChanged = viewModel::setHighContrast,
                 onThemeChanged = viewModel::setThemePreference,
                 onPlaybackSpeedChanged = viewModel::setPlaybackSpeed,
                 onAutoReadingAidChanged = viewModel::setAutoReadingAid,
+                onAutoSpeakClipboardChanged = viewModel::setAutoSpeakClipboard,
                 onHapticFeedbackChanged = viewModel::setHapticFeedback,
                 onEngineModeChanged = viewModel::setEngineMode,
+                onTinyAvaVoiceSelected = viewModel::setTinyAvaVoice,
+                onDownloadTinyAva = viewModel::downloadTinyAvaModel,
+                onCancelTinyAvaDownload = viewModel::cancelTinyAvaDownload,
+                onDeleteTinyAva = viewModel::deleteTinyAvaModel,
                 onOpenPreferredEngineSettings = viewModel::openPreferredEngineSettings,
                 onOpenTalkBackSettings = viewModel::openTalkBackSettings,
                 onInstallOfflineVoice = viewModel::installOfflinePersianVoice,

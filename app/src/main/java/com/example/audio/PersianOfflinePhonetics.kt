@@ -96,4 +96,14 @@ object PersianOfflinePhonetics {
         }
         return sb.toString()
     }
+
+    fun toSpeakablePhonetic(persianText: String): String {
+        return transliterate(persianText)
+            .replace("ā", "aa")
+            .replace("kh", "kh")
+            .replace("'", " ")
+            .replace("-", " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
 }

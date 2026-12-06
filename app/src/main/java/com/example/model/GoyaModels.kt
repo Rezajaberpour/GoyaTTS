@@ -14,15 +14,19 @@ enum class ThemePreference(val label: String) {
 
 enum class TtsEngineMode(val label: String, val subtitle: String) {
     AUTO_HYBRID(
-        "Smart Hybrid (Online + Offline)",
-        "Uses Studio AI online & caches audio; plays cache or device TTS offline"
+        "Smart Hybrid (Online + Tiny-Ava)",
+        "Uses Studio AI online & caches audio; uses Tiny-Ava ONNX or system TTS offline"
+    ),
+    TINY_AVA_OFFLINE(
+        "Tiny-Ava Offline (ONNX)",
+        "100% offline neural Persian & English speech (~34 MB HuggingFace model)"
     ),
     GEMINI_STUDIO(
         "Studio AI Voice",
         "Expressive Gemini Persian voice (automatically cached for offline replay)"
     ),
     ON_DEVICE_TTS(
-        "Offline Device TTS",
+        "System Device TTS",
         "100% offline using local Android fa-IR speech engine & cached audio"
     )
 }
@@ -96,13 +100,21 @@ data class AccessibilitySettings(
     val themePreference: ThemePreference = ThemePreference.SYSTEM,
     val playbackSpeed: Float = 1.0f,
     val autoReadingAid: Boolean = true,
+    val autoSpeakClipboard: Boolean = false,
     val hapticFeedback: Boolean = true,
     val selectedVoiceId: String = "Sulafat",
+    val tinyAvaVoiceId: String = "parisa",
     val selectedStyleId: String = "clear_accessible",
     val engineMode: TtsEngineMode = TtsEngineMode.AUTO_HYBRID
 )
 
 object GoyaCatalog {
+    val tinyAvaVoices = listOf(
+        PersianVoice("parisa", "Parisa", "پریسا", "Female", "Warm Persian (v2)"),
+        PersianVoice("mana", "Mana", "مانا", "Female", "Studio Persian (v2)"),
+        PersianVoice("maya", "Maya", "مایا", "Female", "English Bilingual (v2)")
+    )
+
     val voices = listOf(
         PersianVoice("Sulafat", "Sulafat", "سُلافَت", "Female", "Warm & melodic"),
         PersianVoice("Kore", "Kore", "کوره", "Female", "Clear & crisp"),

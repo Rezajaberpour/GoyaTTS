@@ -26,8 +26,10 @@ class PreferencesRepository(private val context: Context) {
         val THEME_PREFERENCE = stringPreferencesKey("theme_preference")
         val PLAYBACK_SPEED = floatPreferencesKey("playback_speed")
         val AUTO_READING_AID = booleanPreferencesKey("auto_reading_aid")
+        val AUTO_SPEAK_CLIPBOARD = booleanPreferencesKey("auto_speak_clipboard")
         val HAPTIC_FEEDBACK = booleanPreferencesKey("haptic_feedback")
         val SELECTED_VOICE = stringPreferencesKey("selected_voice")
+        val TINY_AVA_VOICE = stringPreferencesKey("tiny_ava_voice")
         val SELECTED_STYLE = stringPreferencesKey("selected_style")
         val ENGINE_MODE = stringPreferencesKey("engine_mode")
     }
@@ -42,8 +44,10 @@ class PreferencesRepository(private val context: Context) {
                 ?: ThemePreference.SYSTEM,
             playbackSpeed = prefs[Keys.PLAYBACK_SPEED] ?: 1.0f,
             autoReadingAid = prefs[Keys.AUTO_READING_AID] ?: true,
+            autoSpeakClipboard = prefs[Keys.AUTO_SPEAK_CLIPBOARD] ?: false,
             hapticFeedback = prefs[Keys.HAPTIC_FEEDBACK] ?: true,
             selectedVoiceId = prefs[Keys.SELECTED_VOICE] ?: "Sulafat",
+            tinyAvaVoiceId = prefs[Keys.TINY_AVA_VOICE] ?: "parisa",
             selectedStyleId = prefs[Keys.SELECTED_STYLE] ?: "clear_accessible",
             engineMode = TtsEngineMode.entries.firstOrNull { it.name == engineName }
                 ?: TtsEngineMode.AUTO_HYBRID
@@ -70,12 +74,20 @@ class PreferencesRepository(private val context: Context) {
         context.goyaPreferencesStore.edit { it[Keys.AUTO_READING_AID] = enabled }
     }
 
+    suspend fun setAutoSpeakClipboard(enabled: Boolean) {
+        context.goyaPreferencesStore.edit { it[Keys.AUTO_SPEAK_CLIPBOARD] = enabled }
+    }
+
     suspend fun setHapticFeedback(enabled: Boolean) {
         context.goyaPreferencesStore.edit { it[Keys.HAPTIC_FEEDBACK] = enabled }
     }
 
     suspend fun setSelectedVoice(voiceId: String) {
         context.goyaPreferencesStore.edit { it[Keys.SELECTED_VOICE] = voiceId }
+    }
+
+    suspend fun setTinyAvaVoice(voiceId: String) {
+        context.goyaPreferencesStore.edit { it[Keys.TINY_AVA_VOICE] = voiceId }
     }
 
     suspend fun setSelectedStyle(styleId: String) {

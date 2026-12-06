@@ -56,6 +56,9 @@ class PersianAudioPlayer(
     private val _onDevicePersianAvailable = MutableStateFlow(false)
     val onDevicePersianAvailable: StateFlow<Boolean> = _onDevicePersianAvailable.asStateFlow()
 
+    private val _canUsePhoneticFallback = MutableStateFlow(false)
+    val canUsePhoneticFallback: StateFlow<Boolean> = _canUsePhoneticFallback.asStateFlow()
+
     private val _activeDeviceEngineName = MutableStateFlow<String?>(null)
     val activeDeviceEngineName: StateFlow<String?> = _activeDeviceEngineName.asStateFlow()
 
@@ -132,12 +135,21 @@ class PersianAudioPlayer(
                     } else {
                         onDeviceTtsReady = true
                         _onDevicePersianAvailable.value = false
-                        _activeDeviceEngineName.value = null
-                        Log.w(TAG, "No third-party TTS engine supports fa-IR on this device")
+                        val enAvail = createdTts.isLanguageAvailable(Locale.US)
+                        if (enAvail >= TextToSpeech.LANG_AVAILABLE) {
+                            createdTts.language = Locale.US
+                            _canUsePhoneticFallback.value = true
+                        } else {
+                            _canUsePhoneticFallback.value = false
+                        }
+                        val label = createdTts.engines.firstOrNull { it.name == currentPkg }?.label ?: "System TTS"
+                        _activeDeviceEngineName.value = label
+                        Log.w(TAG, "No third-party TTS engine supports fa-IR; phonetic fallback ready=${_canUsePhoneticFallback.value}")
                     }
                 } else {
                     onDeviceTtsReady = false
                     _onDevicePersianAvailable.value = false
+                    _canUsePhoneticFallback.value = false
                     _activeDeviceEngineName.value = null
                     Log.w(TAG, "On-device TTS init failed: status=$status")
                 }
@@ -321,6 +333,15 @@ class PersianAudioPlayer(
         onDeviceTts?.setSpeechRate(speed.coerceIn(0.6f, 1.6f))
         val utteranceId = UUID.randomUUID().toString()
         val result = onDeviceTts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        return result == TextToSpeech.SUCCESS
+    }
+
+    fun speakPhoneticFallback(phoneticText: String, speed: Float): Boolean {
+        if (!onDeviceTtsReady || !_canUsePhoneticFallback.value || phoneticText.isBlank()) return false
+        stop()
+        onDeviceTts?.setSpeechRate((speed * 0.92f).coerceIn(0.6f, 1.5f))
+        val utteranceId = UUID.randomUUID().toString()
+        val result = onDeviceTts?.speak(phoneticText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
         return result == TextToSpeech.SUCCESS
     }
 

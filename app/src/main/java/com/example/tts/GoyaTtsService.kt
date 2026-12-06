@@ -18,6 +18,8 @@ import com.example.data.PreferencesRepository
 import com.example.firebase.configureAppCheck
 import com.example.model.GoyaCatalog
 import com.example.model.TtsEngineMode
+import com.example.offline.TinyAvaModelManager
+import com.example.offline.TinyAvaOfflineEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -101,6 +103,8 @@ class GoyaTtsService : TextToSpeechService() {
 
     private lateinit var preferencesRepository: PreferencesRepository
     private lateinit var offlineCache: OfflineAudioCache
+    private lateinit var tinyAvaModelManager: TinyAvaModelManager
+    private lateinit var tinyAvaEngine: TinyAvaOfflineEngine
     private val aiRepository = PersianAiRepository()
 
     @Volatile
@@ -114,6 +118,8 @@ class GoyaTtsService : TextToSpeechService() {
         configureAppCheck(applicationContext, null)
         preferencesRepository = PreferencesRepository(applicationContext)
         offlineCache = OfflineAudioCache(applicationContext)
+        tinyAvaModelManager = TinyAvaModelManager(applicationContext)
+        tinyAvaEngine = TinyAvaOfflineEngine(tinyAvaModelManager)
         Log.d(TAG, "GoyaTtsService created for system TTS / TalkBack")
     }
 
@@ -214,8 +220,30 @@ class GoyaTtsService : TextToSpeechService() {
             return
         }
 
-        // 2. If online and not locked to ON_DEVICE_TTS, use Gemini 3.8 Flash TTS and cache to disk
-        if (online && settings.engineMode != TtsEngineMode.ON_DEVICE_TTS && !stopRequested) {
+        // 2. Use Tiny-Ava offline ONNX engine first if user selected TINY_AVA_OFFLINE or when offline
+        val preferTinyAva = settings.engineMode == TtsEngineMode.TINY_AVA_OFFLINE ||
+            (!online && settings.engineMode != TtsEngineMode.ON_DEVICE_TTS)
+        if (preferTinyAva && tinyAvaEngine.isAvailable() && !stopRequested) {
+            try {
+                val speed = (request.speechRate / 100f).coerceIn(0.6f, 1.6f)
+                val wavBytes = tinyAvaEngine.synthesizeToWav(
+                    text = text,
+                    voiceId = settings.tinyAvaVoiceId,
+                    speed = speed
+                )
+                if (!stopRequested) {
+                    streamWavToCallback(wavBytes, callback)
+                    return
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Tiny-Ava ONNX failed inside GoyaTtsService", e)
+            }
+        }
+
+        // 3. If online and in AUTO_HYBRID / GEMINI_STUDIO, use Gemini 3.8 Flash TTS and cache to disk
+        val allowOnlineCloud = settings.engineMode == TtsEngineMode.AUTO_HYBRID ||
+            settings.engineMode == TtsEngineMode.GEMINI_STUDIO
+        if (online && allowOnlineCloud && !stopRequested) {
             try {
                 val rateStyleHint = when {
                     request.speechRate < 85 -> "slow, deliberate, very clear articulation"
@@ -246,11 +274,29 @@ class GoyaTtsService : TextToSpeechService() {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.w(TAG, "Gemini TTS failed inside GoyaTtsService; trying secondary offline engine", e)
+                Log.w(TAG, "Gemini TTS failed inside GoyaTtsService; trying offline fallbacks", e)
             }
         }
 
-        // 3. Offline / fallback: try a secondary on-device TTS engine (excluding ourselves!)
+        // 4. Fallback to Tiny-Ava ONNX if available (even when Gemini timed out online)
+        if (tinyAvaEngine.isAvailable() && !stopRequested) {
+            try {
+                val speed = (request.speechRate / 100f).coerceIn(0.6f, 1.6f)
+                val wavBytes = tinyAvaEngine.synthesizeToWav(
+                    text = text,
+                    voiceId = settings.tinyAvaVoiceId,
+                    speed = speed
+                )
+                if (!stopRequested) {
+                    streamWavToCallback(wavBytes, callback)
+                    return
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Tiny-Ava ONNX fallback failed inside GoyaTtsService", e)
+            }
+        }
+
+        // 5. Fallback: try a secondary on-device TTS engine (excluding ourselves!)
         if (!stopRequested) {
             val fallbackWav = synthesizeWithSecondarySystemEngine(text, request.language, request.speechRate)
             if (fallbackWav != null) {
