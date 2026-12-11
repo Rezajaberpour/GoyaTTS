@@ -424,6 +424,10 @@ class PersianG2pTokenizer(configFile: File? = null) {
         )
     }
 
+    fun hasSpeakableContent(input: String): Boolean {
+        return input.any { it.isLetterOrDigit() }
+    }
+
     fun normalizeText(input: String): String {
         var text = input.trim()
             .replace('ي', 'ی')
@@ -441,12 +445,13 @@ class PersianG2pTokenizer(configFile: File? = null) {
             .replace('"', ' ')
             .replace("•", " ")
 
-        // Normalize Persian/Arabic digits to ASCII first so we can convert numbers to Persian words
+        // Normalize Persian/Arabic digits & decimal separator to ASCII first
         val asciiDigits = StringBuilder(text.length)
         for (ch in text) {
             when (ch) {
                 in '۰'..'۹' -> asciiDigits.append(('0'.code + (ch - '۰')).toChar())
                 in '٠'..'٩' -> asciiDigits.append(('0'.code + (ch - '٠')).toChar())
+                '٫' -> asciiDigits.append('.')
                 '%', '٪' -> asciiDigits.append(" درصد ")
                 else -> asciiDigits.append(ch)
             }
@@ -459,6 +464,13 @@ class PersianG2pTokenizer(configFile: File? = null) {
             val min = match.groupValues[2].toIntOrNull() ?: 0
             val hourWord = numberToPersianWords(hour)
             if (min == 0) "ساعت $hourWord" else "ساعت $hourWord و ${numberToPersianWords(min)} دقیقه"
+        }
+
+        // Expand decimals like 3.5 -> سه ممیز پنج
+        text = Regex("\\b(\\d{1,4})\\.(\\d{1,3})\\b").replace(text) { match ->
+            val whole = match.groupValues[1].toIntOrNull() ?: return@replace match.value
+            val frac = match.groupValues[2].toIntOrNull() ?: return@replace match.value
+            "${numberToPersianWords(whole)} ممیز ${numberToPersianWords(frac)}"
         }
 
         // Expand standalone integers up to 999,999
@@ -511,10 +523,25 @@ class PersianG2pTokenizer(configFile: File? = null) {
 
     private fun persianWordToIpa(word: String): String {
         val stripped = word.replace("\u200C", "")
+        if (stripped.startsWith("نمی") && stripped.length > 4) {
+            val stem = stripped.substring(3)
+            val stemIpa = PERSIAN_LEXICON[stem] ?: persianStemToIpa(stem)
+            return "nemiː$stemIpa"
+        }
         if (stripped.startsWith("می") && stripped.length > 3) {
             val stem = stripped.substring(2)
             val stemIpa = PERSIAN_LEXICON[stem] ?: persianStemToIpa(stem)
             return "miː$stemIpa"
+        }
+        if (stripped.endsWith("های") && stripped.length > 4) {
+            val base = stripped.dropLast(3)
+            val baseIpa = PERSIAN_LEXICON[base] ?: persianStemToIpa(base)
+            return "${baseIpa}hɒːje"
+        }
+        if (stripped.endsWith("ها") && stripped.length > 3) {
+            val base = stripped.dropLast(2)
+            val baseIpa = PERSIAN_LEXICON[base] ?: persianStemToIpa(base)
+            return "${baseIpa}hɒː"
         }
         return persianStemToIpa(stripped)
     }

@@ -24,9 +24,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.ContentPasteGo
 import androidx.compose.material.icons.rounded.Contrast
+import androidx.compose.material.icons.rounded.DataSaverOn
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DownloadForOffline
 import androidx.compose.material.icons.rounded.FormatSize
+import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Refresh
@@ -62,6 +64,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.example.data.CacheStats
 import com.example.model.AccessibilitySettings
+import com.example.model.AiProviderRoute
 import com.example.model.GoyaCatalog
 import com.example.model.ThemePreference
 import com.example.model.TtsEngineMode
@@ -73,6 +76,7 @@ import kotlin.math.roundToInt
 fun AccessibilityScreen(
     settings: AccessibilitySettings,
     isOnline: Boolean,
+    isPerplexityConfigured: Boolean,
     isGoyaPreferredEngine: Boolean,
     onDevicePersianAvailable: Boolean,
     activeDeviceEngineName: String?,
@@ -87,6 +91,9 @@ fun AccessibilityScreen(
     onHapticFeedbackChanged: (Boolean) -> Unit,
     onEngineModeChanged: (TtsEngineMode) -> Unit,
     onTinyAvaVoiceSelected: (String) -> Unit,
+    onAiProviderRouteChanged: (AiProviderRoute) -> Unit,
+    onPerplexityModelChanged: (String) -> Unit,
+    onTokenSaverChanged: (Boolean) -> Unit,
     onDownloadTinyAva: () -> Unit,
     onCancelTinyAvaDownload: () -> Unit,
     onDeleteTinyAva: () -> Unit,
@@ -236,6 +243,22 @@ fun AccessibilityScreen(
                                 },
                                 onHapticFeedbackChanged = onHapticFeedbackChanged
                             )
+                            AiRoutingAndTokenCard(
+                                settings = settings,
+                                isPerplexityConfigured = isPerplexityConfigured,
+                                onRouteChanged = {
+                                    performHaptic()
+                                    onAiProviderRouteChanged(it)
+                                },
+                                onPerplexityModelChanged = {
+                                    performHaptic()
+                                    onPerplexityModelChanged(it)
+                                },
+                                onTokenSaverChanged = {
+                                    performHaptic()
+                                    onTokenSaverChanged(it)
+                                }
+                            )
                             ContrastAndThemeCard(
                                 settings = settings,
                                 onHighContrastChanged = {
@@ -309,6 +332,25 @@ fun AccessibilityScreen(
                         onInstallOfflineVoice = {
                             performHaptic()
                             onInstallOfflineVoice(context)
+                        }
+                    )
+                }
+
+                item {
+                    AiRoutingAndTokenCard(
+                        settings = settings,
+                        isPerplexityConfigured = isPerplexityConfigured,
+                        onRouteChanged = {
+                            performHaptic()
+                            onAiProviderRouteChanged(it)
+                        },
+                        onPerplexityModelChanged = {
+                            performHaptic()
+                            onPerplexityModelChanged(it)
+                        },
+                        onTokenSaverChanged = {
+                            performHaptic()
+                            onTokenSaverChanged(it)
                         }
                     )
                 }
@@ -970,5 +1012,160 @@ private fun ToggleSettingRow(
             onCheckedChange = onCheckedChange,
             modifier = Modifier.testTag(testTag)
         )
+    }
+}
+
+@Composable
+private fun AiRoutingAndTokenCard(
+    settings: AccessibilitySettings,
+    isPerplexityConfigured: Boolean,
+    onRouteChanged: (AiProviderRoute) -> Unit,
+    onPerplexityModelChanged: (String) -> Unit,
+    onTokenSaverChanged: (Boolean) -> Unit
+) {
+    Card(
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+        ),
+        border = if (settings.highContrast) {
+            BorderStroke(2.dp, MaterialTheme.colorScheme.outline)
+        } else null,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("ai_routing_token_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Hub,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = "مسیر هوش مصنوعی • Perplexity & Gemini",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (isPerplexityConfigured) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    }
+                ) {
+                    Text(
+                        text = if (isPerplexityConfigured) "Perplexity آماده" else "Secrets لازم",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isPerplexityConfigured) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSecondaryContainer
+                        },
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            if (!isPerplexityConfigured) {
+                Text(
+                    text = "برای فعال‌سازی Perplexity AI، کلید PERPLEXITY_API_KEY را در پنل Secrets وارد کنید. مسیر Gemini، Tiny-Ava و حالت آفلاین هم‌اکنون فعال است.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            ToggleSettingRow(
+                icon = Icons.Rounded.DataSaverOn,
+                title = "صرفه‌جویی در توکن • Token-Saver Mode",
+                subtitle = "پاسخ‌های فشرده، کش هوشمند محلی (۰ توکن در تکرار) و جابه‌جایی خودکار هنگام پر شدن سهمیه",
+                checked = settings.tokenSaverMode,
+                testTag = "token_saver_switch",
+                onCheckedChange = onTokenSaverChanged
+            )
+
+            AiProviderRoute.entries.forEach { route ->
+                val selected = settings.aiProviderRoute == route
+                Surface(
+                    onClick = { onRouteChanged(route) },
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (selected) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surface
+                    },
+                    border = BorderStroke(
+                        width = if (selected) 2.dp else 1.dp,
+                        color = if (selected) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.outlineVariant
+                        }
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ai_route_${route.name}")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = route.label,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = if (selected) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            }
+                        )
+                        Text(
+                            text = route.subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (selected) {
+                                MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                }
+            }
+
+            Text(
+                text = "مدل Perplexity:",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary
+            )
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(GoyaCatalog.perplexityModels, key = { it.first }) { (id, label) ->
+                    val selected = settings.perplexityModelId == id
+                    FilterChip(
+                        selected = selected,
+                        onClick = { onPerplexityModelChanged(id) },
+                        label = { Text(label) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer
+                        ),
+                        modifier = Modifier.testTag("perplexity_model_$id")
+                    )
+                }
+            }
+        }
     }
 }

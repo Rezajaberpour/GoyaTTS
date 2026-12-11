@@ -7,7 +7,10 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
 import android.util.Log
+import com.example.audio.WavPcmUtils
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -15,9 +18,6 @@ import java.io.ByteArrayOutputStream
 import java.nio.FloatBuffer
 import java.nio.IntBuffer
 import java.nio.LongBuffer
-import kotlin.math.abs
-import kotlin.math.max
-import kotlin.math.roundToInt
 
 private const val TAG = "TinyAvaOfflineEngine"
 
@@ -44,6 +44,24 @@ class TinyAvaOfflineEngine(
         text: String,
         voiceId: String,
         speed: Float = 1.0f
+    ): ByteArray {
+        return synthesizeStreaming(
+            text = text,
+            voiceId = voiceId,
+            speed = speed,
+            onClausePcmReady = { _, _, _ -> }
+        )
+    }
+
+    /**
+     * Synthesizes clause-by-clause and invokes [onClausePcmReady] as each 16-bit mono PCM chunk is
+     * ready—following gradium-ai/xn-ptts streaming architecture for immediate first-word playback.
+     */
+    suspend fun synthesizeStreaming(
+        text: String,
+        voiceId: String,
+        speed: Float = 1.0f,
+        onClausePcmReady: suspend (pcm16Bytes: ByteArray, sampleRate: Int, isLast: Boolean) -> Unit
     ): ByteArray = withContext(Dispatchers.IO) {
         mutex.withLock {
             if (!modelManager.isModelReady()) {
@@ -57,10 +75,13 @@ class TinyAvaOfflineEngine(
             val sampleRate = g2p.config.sampleRate
             val speakerId = g2p.resolveSpeakerId(voiceId)
             val clauses = splitIntoClauses(text)
-            val pcmSamplesAll = ArrayList<Float>()
+            val combinedPcm = ByteArrayOutputStream()
+            val pauseBytes = ByteArray(((sampleRate * 0.09f).toInt()) * 2) // 90ms natural clause breath
 
             clauses.forEachIndexed { idx, clause ->
+                currentCoroutineContext().ensureActive()
                 val utterance = g2p.tokenize(clause)
+                val isLast = idx == clauses.lastIndex
                 if (utterance.tokens.size > 2) {
                     val audio = runOnnxInference(
                         env = env,
@@ -70,22 +91,34 @@ class TinyAvaOfflineEngine(
                         speakerId = speakerId,
                         speed = speed
                     )
-                    for (sample in audio) {
-                        pcmSamplesAll.add(sample)
-                    }
-                    if (idx < clauses.lastIndex) {
-                        // Brief 110ms natural clause pause
-                        val pauseSamples = (sampleRate * 0.11f).toInt()
-                        repeat(pauseSamples) { pcmSamplesAll.add(0f) }
+                    val clausePcm = WavPcmUtils.floatSamplesToPcm16Bytes(
+                        samples = audio,
+                        sampleRate = sampleRate,
+                        trimSilenceEdges = true,
+                        fadeEdgeMs = 5
+                    )
+                    if (clausePcm.isNotEmpty()) {
+                        val payload = if (!isLast) {
+                            clausePcm + pauseBytes
+                        } else {
+                            clausePcm
+                        }
+                        combinedPcm.write(payload)
+                        onClausePcmReady(payload, sampleRate, isLast)
                     }
                 }
             }
 
-            if (pcmSamplesAll.isEmpty()) {
+            val finalPcm = combinedPcm.toByteArray()
+            if (finalPcm.isEmpty()) {
                 throw IllegalStateException("Tiny-Ava generated empty audio for input.")
             }
 
-            encodeFloatPcmToWav(pcmSamplesAll.toFloatArray(), sampleRate)
+            WavPcmUtils.wrapPcm16AsWav(
+                pcmBytes = finalPcm,
+                sampleRate = sampleRate,
+                channelCount = 1
+            )
         }
     }
 
@@ -157,7 +190,33 @@ class TinyAvaOfflineEngine(
         val isScalar = shape.isEmpty()
 
         return when {
-            "token" in lower || "input_id" in lower || lower == "x" || lower == "ids" -> {
+            "length_scale" in lower -> {
+                val scale = (1f / speed.coerceIn(0.6f, 2.0f)).coerceIn(0.5f, 1.7f)
+                val tensorShape = if (isScalar) longArrayOf() else longArrayOf(1L)
+                OnnxTensor.createTensor(env, FloatBuffer.wrap(floatArrayOf(scale)), tensorShape)
+            }
+            "length" in lower -> {
+                val len = tokens.size.toLong()
+                val tensorShape = if (isScalar) longArrayOf() else longArrayOf(1L)
+                if (info.type == OnnxJavaType.INT32) {
+                    OnnxTensor.createTensor(env, IntBuffer.wrap(intArrayOf(len.toInt())), tensorShape)
+                } else {
+                    OnnxTensor.createTensor(env, LongBuffer.wrap(longArrayOf(len)), tensorShape)
+                }
+            }
+            "mask" in lower -> {
+                val onesLong = LongArray(tokens.size) { 1L }
+                if (info.type == OnnxJavaType.FLOAT) {
+                    val onesFloat = FloatArray(tokens.size) { 1f }
+                    OnnxTensor.createTensor(env, FloatBuffer.wrap(onesFloat), longArrayOf(1L, tokens.size.toLong()))
+                } else if (info.type == OnnxJavaType.INT32) {
+                    val onesInt = IntArray(tokens.size) { 1 }
+                    OnnxTensor.createTensor(env, IntBuffer.wrap(onesInt), longArrayOf(1L, tokens.size.toLong()))
+                } else {
+                    OnnxTensor.createTensor(env, LongBuffer.wrap(onesLong), longArrayOf(1L, tokens.size.toLong()))
+                }
+            }
+            "token" in lower || "input_id" in lower || "phoneme" in lower || lower == "x" || lower == "ids" -> {
                 if (info.type == OnnxJavaType.INT32) {
                     val arr = IntArray(tokens.size) { tokens[it].toInt() }
                     OnnxTensor.createTensor(env, IntBuffer.wrap(arr), longArrayOf(1L, arr.size.toLong()))
@@ -185,11 +244,6 @@ class TinyAvaOfflineEngine(
                 val tensorShape = if (isScalar) longArrayOf() else longArrayOf(1L)
                 OnnxTensor.createTensor(env, FloatBuffer.wrap(floatArrayOf(speed.coerceIn(0.6f, 2.0f))), tensorShape)
             }
-            "length_scale" in lower -> {
-                val scale = (1f / speed.coerceIn(0.6f, 2.0f)).coerceIn(0.5f, 1.7f)
-                val tensorShape = if (isScalar) longArrayOf() else longArrayOf(1L)
-                OnnxTensor.createTensor(env, FloatBuffer.wrap(floatArrayOf(scale)), tensorShape)
-            }
             "pitch_shift" in lower -> {
                 val tensorShape = if (isScalar) longArrayOf() else longArrayOf(1L)
                 OnnxTensor.createTensor(env, FloatBuffer.wrap(floatArrayOf(0f)), tensorShape)
@@ -198,7 +252,11 @@ class TinyAvaOfflineEngine(
                 val tensorShape = if (isScalar) longArrayOf() else longArrayOf(1L)
                 OnnxTensor.createTensor(env, FloatBuffer.wrap(floatArrayOf(1f)), tensorShape)
             }
-            "scale" in lower -> {
+            "scales" in lower -> {
+                val lenScale = (1f / speed.coerceIn(0.6f, 2.0f)).coerceIn(0.5f, 1.7f)
+                OnnxTensor.createTensor(env, FloatBuffer.wrap(floatArrayOf(0.667f, lenScale, 0.8f)), longArrayOf(3L))
+            }
+            "scale" in lower || "noise" in lower -> {
                 val tensorShape = if (isScalar) longArrayOf() else longArrayOf(1L)
                 OnnxTensor.createTensor(env, FloatBuffer.wrap(floatArrayOf(0.667f)), tensorShape)
             }
@@ -209,6 +267,8 @@ class TinyAvaOfflineEngine(
     private fun extractFloatSamples(value: Any?): FloatArray {
         return when (value) {
             is FloatArray -> value
+            is ShortArray -> FloatArray(value.size) { value[it] / 32768f }
+            is DoubleArray -> FloatArray(value.size) { value[it].toFloat() }
             is Array<*> -> {
                 val out = ArrayList<Float>()
                 flattenFloatArrays(value, out)
@@ -222,13 +282,16 @@ class TinyAvaOfflineEngine(
         for (item in arr) {
             when (item) {
                 is FloatArray -> item.forEach { out.add(it) }
+                is ShortArray -> item.forEach { out.add(it / 32768f) }
+                is DoubleArray -> item.forEach { out.add(it.toFloat()) }
                 is Array<*> -> flattenFloatArrays(item, out)
                 is Float -> out.add(item)
+                is Double -> out.add(item.toFloat())
             }
         }
     }
 
-    private fun splitIntoClauses(text: String): List<String> {
+    internal fun splitIntoClauses(text: String): List<String> {
         val rawParts = text.split(Regex("(?<=[.!?؟؛\\n])\\s*"))
             .map { it.trim() }
             .filter { it.isNotBlank() }
@@ -236,70 +299,32 @@ class TinyAvaOfflineEngine(
 
         val result = ArrayList<String>()
         for (part in rawParts) {
-            if (part.length <= 160) {
+            if (part.length <= 95) {
                 result.add(part)
             } else {
-                val words = part.split(Regex("\\s+"))
-                val buf = StringBuilder()
-                for (w in words) {
-                    if (buf.length + w.length + 1 > 160 && buf.isNotEmpty()) {
-                        result.add(buf.toString().trim())
-                        buf.clear()
+                // Also split long clauses at commas so first-chunk latency stays low
+                val subParts = part.split(Regex("(?<=[،,])\\s*"))
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                for (sub in subParts) {
+                    if (sub.length <= 120) {
+                        result.add(sub)
+                    } else {
+                        val words = sub.split(Regex("\\s+"))
+                        val buf = StringBuilder()
+                        for (w in words) {
+                            if (buf.length + w.length + 1 > 120 && buf.isNotEmpty()) {
+                                result.add(buf.toString().trim())
+                                buf.clear()
+                            }
+                            if (buf.isNotEmpty()) buf.append(' ')
+                            buf.append(w)
+                        }
+                        if (buf.isNotEmpty()) result.add(buf.toString().trim())
                     }
-                    if (buf.isNotEmpty()) buf.append(' ')
-                    buf.append(w)
                 }
-                if (buf.isNotEmpty()) result.add(buf.toString().trim())
             }
         }
         return result
-    }
-
-    private fun encodeFloatPcmToWav(samples: FloatArray, sampleRate: Int): ByteArray {
-        var peak = 0f
-        for (s in samples) {
-            val a = abs(s)
-            if (a > peak) peak = a
-        }
-        val normScale = if (peak > 0.98f) 0.98f / peak else 1f
-
-        val dataSize = samples.size * 2
-        val byteStream = ByteArrayOutputStream(44 + dataSize)
-
-        fun writeAscii(s: String) = byteStream.write(s.toByteArray(Charsets.US_ASCII))
-        fun writeIntLe(v: Int) {
-            byteStream.write(v and 0xFF)
-            byteStream.write((v shr 8) and 0xFF)
-            byteStream.write((v shr 16) and 0xFF)
-            byteStream.write((v shr 24) and 0xFF)
-        }
-        fun writeShortLe(v: Int) {
-            byteStream.write(v and 0xFF)
-            byteStream.write((v shr 8) and 0xFF)
-        }
-
-        // Standard 16-bit mono PCM RIFF WAV header
-        writeAscii("RIFF")
-        writeIntLe(36 + dataSize)
-        writeAscii("WAVE")
-        writeAscii("fmt ")
-        writeIntLe(16)
-        writeShortLe(1) // PCM
-        writeShortLe(1) // Mono
-        writeIntLe(sampleRate)
-        writeIntLe(sampleRate * 2)
-        writeShortLe(2)
-        writeShortLe(16)
-        writeAscii("data")
-        writeIntLe(dataSize)
-
-        for (sample in samples) {
-            val clamped = (sample * normScale).coerceIn(-1f, 1f)
-            val pcm = (clamped * 32767f).roundToInt().coerceIn(-32768, 32767)
-            byteStream.write(pcm and 0xFF)
-            byteStream.write((pcm shr 8) and 0xFF)
-        }
-
-        return byteStream.toByteArray()
     }
 }

@@ -358,6 +358,7 @@ private fun GoyaTabContent(
             AppTab.ACCESSIBILITY -> AccessibilityScreen(
                 settings = settings,
                 isOnline = isOnline,
+                isPerplexityConfigured = viewModel.isPerplexityConfigured,
                 isGoyaPreferredEngine = isGoyaPreferredEngine,
                 onDevicePersianAvailable = onDevicePersianAvailable,
                 activeDeviceEngineName = activeDeviceEngineName,
@@ -372,6 +373,9 @@ private fun GoyaTabContent(
                 onHapticFeedbackChanged = viewModel::setHapticFeedback,
                 onEngineModeChanged = viewModel::setEngineMode,
                 onTinyAvaVoiceSelected = viewModel::setTinyAvaVoice,
+                onAiProviderRouteChanged = viewModel::setAiProviderRoute,
+                onPerplexityModelChanged = viewModel::setPerplexityModelId,
+                onTokenSaverChanged = viewModel::setTokenSaverMode,
                 onDownloadTinyAva = viewModel::downloadTinyAvaModel,
                 onCancelTinyAvaDownload = viewModel::cancelTinyAvaDownload,
                 onDeleteTinyAva = viewModel::deleteTinyAvaModel,

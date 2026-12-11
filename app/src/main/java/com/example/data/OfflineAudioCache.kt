@@ -40,6 +40,7 @@ class OfflineAudioCache(context: Context) {
     }
     private val audioIndexFile = File(cacheDir, "audio_index.json")
     private val readingAidFile = File(cacheDir, "reading_aids.json")
+    private val textTransformFile = File(cacheDir, "text_transforms.json")
     private val mutex = Mutex()
 
     suspend fun saveAudio(
@@ -178,12 +179,13 @@ class OfflineAudioCache(context: Context) {
     suspend fun saveReadingAid(text: String, info: ReadingAidInfo) = withContext(Dispatchers.IO) {
         mutex.withLock {
             val key = hashKey(text.trim())
-            val root = readReadingAidMapLocked()
+            val root = readJsonMapLocked(readingAidFile)
             val entry = JSONObject().apply {
                 put("persianWithEzafeHints", info.persianWithEzafeHints)
                 put("transliteration", info.transliteration)
                 put("englishTranslation", info.englishTranslation)
                 put("pronunciationNote", info.pronunciationNote)
+                put("providerUsed", info.providerUsed)
             }
             root.put(key, entry)
             readingAidFile.writeText(root.toString())
@@ -193,14 +195,36 @@ class OfflineAudioCache(context: Context) {
     suspend fun findReadingAid(text: String): ReadingAidInfo? = withContext(Dispatchers.IO) {
         mutex.withLock {
             val key = hashKey(text.trim())
-            val root = readReadingAidMapLocked()
+            val root = readJsonMapLocked(readingAidFile)
             val obj = root.optJSONObject(key) ?: return@withLock null
             ReadingAidInfo(
                 persianWithEzafeHints = obj.optString("persianWithEzafeHints"),
                 transliteration = obj.optString("transliteration"),
                 englishTranslation = obj.optString("englishTranslation"),
-                pronunciationNote = obj.optString("pronunciationNote")
+                pronunciationNote = obj.optString("pronunciationNote"),
+                providerUsed = obj.optString("providerUsed", "")
             )
+        }
+    }
+
+    suspend fun saveTextTransform(
+        inputText: String,
+        simplify: Boolean,
+        outputText: String
+    ) = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val key = hashKey("${inputText.trim()}|$simplify")
+            val root = readJsonMapLocked(textTransformFile)
+            root.put(key, outputText)
+            textTransformFile.writeText(root.toString())
+        }
+    }
+
+    suspend fun findTextTransform(inputText: String, simplify: Boolean): String? = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val key = hashKey("${inputText.trim()}|$simplify")
+            val root = readJsonMapLocked(textTransformFile)
+            root.optString(key).takeIf { it.isNotBlank() }
         }
     }
 
@@ -221,12 +245,12 @@ class OfflineAudioCache(context: Context) {
         audioIndexFile.writeText(arr.toString())
     }
 
-    private fun readReadingAidMapLocked(): JSONObject {
-        if (!readingAidFile.exists()) return JSONObject()
+    private fun readJsonMapLocked(file: File): JSONObject {
+        if (!file.exists()) return JSONObject()
         return try {
-            JSONObject(readingAidFile.readText())
+            JSONObject(file.readText())
         } catch (e: Exception) {
-            Log.w(TAG, "Corrupted reading aid cache, resetting", e)
+            Log.w(TAG, "Corrupted JSON cache at ${file.name}, resetting", e)
             JSONObject()
         }
     }

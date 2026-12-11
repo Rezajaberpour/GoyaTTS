@@ -31,6 +31,25 @@ enum class TtsEngineMode(val label: String, val subtitle: String) {
     )
 }
 
+enum class AiProviderRoute(val label: String, val subtitle: String) {
+    AUTO_SMART(
+        "خودکار هوشمند (Gemini + Perplexity)",
+        "در صورت محدودیت توکن یا سهمیه، خودکار به مسیر جایگزین یا آفلاین می‌رود"
+    ),
+    PERPLEXITY_PRIMARY(
+        "اولویت Perplexity AI",
+        "ابتدا Perplexity (Sonar) و در صورت محدودیت به Gemini یا آفلاین می‌رود"
+    ),
+    GEMINI_PRIMARY(
+        "اولویت Gemini",
+        "ابتدا Gemini و در صورت پر شدن توکن به Perplexity یا آفلاین می‌رود"
+    ),
+    OFFLINE_ONLY(
+        "فقط آفلاین (۰ توکن)",
+        "بدون مصرف اینترنت یا توکن؛ استفاده از موتور آفلاین و تلفظ محلی"
+    )
+}
+
 data class PersianVoice(
     val id: String,
     val displayName: String,
@@ -74,7 +93,8 @@ data class ReadingAidInfo(
     val persianWithEzafeHints: String,
     val transliteration: String,
     val englishTranslation: String,
-    val pronunciationNote: String
+    val pronunciationNote: String,
+    val providerUsed: String = ""
 )
 
 data class SpokenHistoryItem(
@@ -105,10 +125,18 @@ data class AccessibilitySettings(
     val selectedVoiceId: String = "Sulafat",
     val tinyAvaVoiceId: String = "parisa",
     val selectedStyleId: String = "clear_accessible",
-    val engineMode: TtsEngineMode = TtsEngineMode.AUTO_HYBRID
+    val engineMode: TtsEngineMode = TtsEngineMode.AUTO_HYBRID,
+    val aiProviderRoute: AiProviderRoute = AiProviderRoute.AUTO_SMART,
+    val perplexityModelId: String = "sonar",
+    val tokenSaverMode: Boolean = true
 )
 
 object GoyaCatalog {
+    val perplexityModels = listOf(
+        "sonar" to "Sonar (سریع و کم‌مصرف توکن)",
+        "sonar-pro" to "Sonar Pro (تحلیل عمیق‌تر)"
+    )
+
     val tinyAvaVoices = listOf(
         PersianVoice("parisa", "Parisa", "پریسا", "Female", "Warm Persian (v2)"),
         PersianVoice("mana", "Mana", "مانا", "Female", "Studio Persian (v2)"),

@@ -2,6 +2,7 @@ package com.example
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.example.ai.PerplexityClient
 import com.example.audio.PersianOfflinePhonetics
 import com.example.data.OfflineAudioCache
 import com.example.model.ReadingAidInfo
@@ -10,6 +11,7 @@ import java.io.File
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -70,7 +72,37 @@ class OfflineSupportTest {
     }
 
     @Test
-    fun `offline audio cache saves and retrieves wav audio and reading aid`() = runTest {
+    fun `perplexity client handles token budget, key check, citations, and fenced json`() {
+        val unconfigured = PerplexityClient { "YOUR_PERPLEXITY_API_KEY" }
+        assertFalse(unconfigured.isConfigured())
+
+        val configured = PerplexityClient { "pplx-test-token-123" }
+        assertTrue(configured.isConfigured())
+
+        val trimmed = configured.trimForTokenBudget("a".repeat(1200), tokenSaverMode = true, maxCharsSaver = 400, maxCharsFull = 1000)
+        assertEquals(400, trimmed.length)
+
+        val cleaned = configured.cleanPersianOutput("«سلام بر شما[1][2]»")
+        assertEquals("سلام بر شما", cleaned)
+
+        val fenced = """
+            ```json
+            {
+              "persianWithEzafeHints": "سَلامِ گَرْم",
+              "transliteration": "salām-e garm",
+              "englishTranslation": "Warm greeting[1]",
+              "pronunciationNote": "Stress on garm"
+            }
+            ```
+        """.trimIndent()
+        val aid = configured.parseReadingAidJson(fenced, "سلام گرم", "Perplexity (sonar)")
+        assertEquals("سَلامِ گَرْم", aid.persianWithEzafeHints)
+        assertEquals("Warm greeting", aid.englishTranslation)
+        assertEquals("Perplexity (sonar)", aid.providerUsed)
+    }
+
+    @Test
+    fun `offline audio cache saves and retrieves wav audio, reading aid, and text transforms`() = runTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val cache = OfflineAudioCache(context)
         cache.clearAll()
@@ -102,11 +134,17 @@ class OfflineSupportTest {
             persianWithEzafeHints = "صُبحِ بِخِیر",
             transliteration = "sobh bekheir",
             englishTranslation = "Good morning",
-            pronunciationNote = "Warm greeting"
+            pronunciationNote = "Warm greeting",
+            providerUsed = "Perplexity (sonar)"
         )
         cache.saveReadingAid(text, aid)
         val loadedAid = cache.findReadingAid(text)
         assertEquals("Good morning", loadedAid?.englishTranslation)
+        assertEquals("Perplexity (sonar)", loadedAid?.providerUsed)
+
+        cache.saveTextTransform("Good morning", simplify = true, outputText = "صبح بخیر")
+        assertEquals("صبح بخیر", cache.findTextTransform("Good morning", simplify = true))
+        assertNull(cache.findTextTransform("Good morning", simplify = false))
 
         val stats = cache.getCacheStats()
         assertEquals(1, stats.audioCount)

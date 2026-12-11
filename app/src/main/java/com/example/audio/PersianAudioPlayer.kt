@@ -2,12 +2,18 @@ package com.example.audio
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.AudioAttributes
-import android.media.MediaPlayer
+import android.media.AudioFocusRequest
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
 import android.media.PlaybackParams
+import android.os.Build
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -17,7 +23,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.io.File
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.abs
@@ -46,9 +52,15 @@ class PersianAudioPlayer(
     private val context: Context,
     private val scope: CoroutineScope
 ) {
-    private var mediaPlayer: MediaPlayer? = null
-    private var progressJob: Job? = null
-    private var tempAudioFile: File? = null
+    private var audioTrack: AudioTrack? = null
+    private var streamJob: Job? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+
+    @Volatile
+    private var isStreamPaused = false
+
+    @Volatile
     private var currentSpeed: Float = 1.0f
 
     private var onDeviceTts: TextToSpeech? = null
@@ -79,26 +91,40 @@ class PersianAudioPlayer(
         initOnDeviceTts()
     }
 
-    private fun initOnDeviceTts(enginePackage: String? = null, candidateEngines: List<TextToSpeech.EngineInfo>? = null) {
+    private fun queryNonSelfTtsEngines(): List<String> {
+        return try {
+            val intent = Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE)
+            @Suppress("DEPRECATION")
+            val resolved = context.packageManager.queryIntentServices(intent, PackageManager.GET_META_DATA)
+            resolved.mapNotNull { it.serviceInfo?.packageName }
+                .distinct()
+                .filter { it != context.packageName }
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to query secondary TTS engines", e)
+            emptyList()
+        }
+    }
+
+    private fun initOnDeviceTts(enginePackage: String? = null, candidateEngines: List<String>? = null) {
         try {
+            val allOtherEngines = candidateEngines ?: queryNonSelfTtsEngines()
+            // Avoid binding to Goya itself if Goya is the default system engine
+            val targetPkg = enginePackage ?: allOtherEngines.firstOrNull()
+
             lateinit var createdTts: TextToSpeech
             val listener = TextToSpeech.OnInitListener { status ->
                 if (status == TextToSpeech.SUCCESS) {
                     val ownPackage = context.packageName
                     val currentPkg = enginePackage ?: createdTts.defaultEngine
-                    val otherEngines = candidateEngines
-                        ?: createdTts.engines.filter { it.name != ownPackage && it.name != currentPkg }
+                    val remaining = allOtherEngines.filter { it != currentPkg && it != ownPackage }
 
-                    // Never bind to ourselves when Goya Voice is the system Preferred engine
                     if (currentPkg == ownPackage) {
-                        if (otherEngines.isNotEmpty()) {
-                            val next = otherEngines.first()
-                            val tail = otherEngines.drop(1)
-                            try {
-                                createdTts.shutdown()
-                            } catch (_: Exception) {
-                            }
-                            initOnDeviceTts(enginePackage = next.name, candidateEngines = tail)
+                        try {
+                            createdTts.shutdown()
+                        } catch (_: Exception) {
+                        }
+                        if (remaining.isNotEmpty()) {
+                            initOnDeviceTts(enginePackage = remaining.first(), candidateEngines = remaining.drop(1))
                         } else {
                             onDeviceTtsReady = false
                             _onDevicePersianAvailable.value = false
@@ -108,7 +134,7 @@ class PersianAudioPlayer(
                     }
 
                     val persianLocale = Locale.forLanguageTag("fa-IR")
-                    val faLang = Locale("fa")
+                    val faLang = Locale.forLanguageTag("fa")
                     val availIr = createdTts.isLanguageAvailable(persianLocale)
                     val availFa = createdTts.isLanguageAvailable(faLang)
                     val bestLocale = when {
@@ -124,14 +150,12 @@ class PersianAudioPlayer(
                         val label = createdTts.engines.firstOrNull { it.name == currentPkg }?.label ?: "System TTS"
                         _activeDeviceEngineName.value = label
                         Log.d(TAG, "On-device Persian TTS ready ($bestLocale) via $label")
-                    } else if (otherEngines.isNotEmpty()) {
-                        val next = otherEngines.first()
-                        val tail = otherEngines.drop(1)
+                    } else if (remaining.isNotEmpty()) {
                         try {
                             createdTts.shutdown()
                         } catch (_: Exception) {
                         }
-                        initOnDeviceTts(enginePackage = next.name, candidateEngines = tail)
+                        initOnDeviceTts(enginePackage = remaining.first(), candidateEngines = remaining.drop(1))
                     } else {
                         onDeviceTtsReady = true
                         _onDevicePersianAvailable.value = false
@@ -155,8 +179,8 @@ class PersianAudioPlayer(
                 }
             }
 
-            createdTts = if (enginePackage != null) {
-                TextToSpeech(context.applicationContext, listener, enginePackage)
+            createdTts = if (targetPkg != null && targetPkg != context.packageName) {
+                TextToSpeech(context.applicationContext, listener, targetPkg)
             } else {
                 TextToSpeech(context.applicationContext, listener)
             }
@@ -232,10 +256,18 @@ class PersianAudioPlayer(
     }
 
     fun extractWaveformFromWav(wavBytes: ByteArray, barCount: Int = 36): List<Float> {
-        val headerOffset = 44
-        if (wavBytes.size <= headerOffset + 4) return defaultWaveformBars(barCount)
+        val meta = WavPcmUtils.parseHeader(wavBytes)
+        if (meta.dataLength <= 4) return defaultWaveformBars(barCount)
+        return extractWaveformFromPcm16(wavBytes, meta.dataOffset, meta.dataLength, barCount)
+    }
 
-        val sampleCount = (wavBytes.size - headerOffset) / 2
+    private fun extractWaveformFromPcm16(
+        bytes: ByteArray,
+        offset: Int,
+        length: Int,
+        barCount: Int = 36
+    ): List<Float> {
+        val sampleCount = length / 2
         if (sampleCount <= 0) return defaultWaveformBars(barCount)
 
         val step = max(1, sampleCount / barCount)
@@ -248,10 +280,10 @@ class PersianAudioPlayer(
             val innerStride = max(1, (endSample - startSample) / 32)
             var i = startSample
             while (i < endSample) {
-                val byteIdx = headerOffset + i * 2
-                if (byteIdx + 1 < wavBytes.size) {
-                    val lo = wavBytes[byteIdx].toInt() and 0xFF
-                    val hi = wavBytes[byteIdx + 1].toInt()
+                val byteIdx = offset + i * 2
+                if (byteIdx + 1 < bytes.size) {
+                    val lo = bytes[byteIdx].toInt() and 0xFF
+                    val hi = bytes[byteIdx + 1].toInt()
                     val sample = (hi shl 8) or lo
                     val magnitude = abs(sample)
                     if (magnitude > peak) peak = magnitude
@@ -265,10 +297,14 @@ class PersianAudioPlayer(
     }
 
     fun estimateWavDurationMs(wavBytes: ByteArray): Int {
-        val pcmBytes = max(0, wavBytes.size - 44)
-        return ((pcmBytes / 48_000f) * 1000f).toInt()
+        return WavPcmUtils.parseHeader(wavBytes).durationMs
     }
 
+    /**
+     * Streams WAV audio via Android AudioTrack (MODE_STREAM) following gradium-ai/xn-ptts Phonon
+     * low-latency playback architecture—eliminating MediaPlayer temp files, prepare stalls, and
+     * PlaybackParams state crashes.
+     */
     fun playWavBytes(
         wavBytes: ByteArray,
         speed: Float,
@@ -276,54 +312,279 @@ class PersianAudioPlayer(
     ) {
         stop()
         currentSpeed = speed.coerceIn(0.6f, 1.6f)
-        val bars = extractWaveformFromWav(wavBytes)
+        val meta = WavPcmUtils.parseHeader(wavBytes)
+        if (meta.dataLength <= 0) {
+            Log.w(TAG, "Empty PCM payload in playWavBytes")
+            return
+        }
 
-        try {
-            val file = File(context.cacheDir, "goya_tts_${System.currentTimeMillis()}.wav")
-            file.writeBytes(wavBytes)
-            tempAudioFile = file
+        val bars = if (meta.bitsPerSample == 16) {
+            extractWaveformFromPcm16(wavBytes, meta.dataOffset, meta.dataLength)
+        } else {
+            defaultWaveformBars()
+        }
+        val durationMs = max(1, meta.durationMs)
 
-            val player = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
+        streamJob = scope.launch(Dispatchers.IO) {
+            var track: AudioTrack? = null
+            try {
+                requestAudioFocus()
+                track = createStreamingAudioTrack(
+                    sampleRate = meta.sampleRate,
+                    channelCount = meta.channelCount,
+                    audioFormat = meta.audioFormat,
+                    speed = currentSpeed
                 )
-                setDataSource(file.absolutePath)
-                prepare()
-                try {
-                    playbackParams = PlaybackParams().setSpeed(currentSpeed)
-                } catch (e: Exception) {
-                    Log.w(TAG, "Unable to set playback speed $currentSpeed", e)
+                audioTrack = track
+                track.play()
+
+                _playbackState.value = PlaybackUiState(
+                    isPlaying = true,
+                    isPaused = false,
+                    progress = 0f,
+                    currentPositionMs = 0,
+                    durationMs = durationMs,
+                    waveformBars = bars,
+                    activeEngineLabel = engineLabel
+                )
+
+                val chunkSize = WavPcmUtils.frameAlignedChunkSize(
+                    sampleRate = meta.sampleRate,
+                    channelCount = meta.channelCount,
+                    bitsPerSample = meta.bitsPerSample
+                )
+                val endOffset = meta.dataOffset + meta.dataLength
+                var offset = meta.dataOffset
+
+                while (offset < endOffset && isActive) {
+                    while (isStreamPaused && isActive) {
+                        delay(40L)
+                    }
+                    if (!isActive) break
+
+                    val toWrite = min(chunkSize, endOffset - offset)
+                    val written = track.write(wavBytes, offset, toWrite, AudioTrack.WRITE_BLOCKING)
+                    if (written < 0) {
+                        Log.w(TAG, "AudioTrack write error: $written")
+                        break
+                    }
+                    offset += written
+                    val bytesPlayed = offset - meta.dataOffset
+                    val ratio = (bytesPlayed.toFloat() / meta.dataLength.toFloat()).coerceIn(0f, 1f)
+                    _playbackState.value = _playbackState.value.copy(
+                        isPlaying = !isStreamPaused,
+                        isPaused = isStreamPaused,
+                        progress = ratio,
+                        currentPositionMs = (durationMs * ratio).toInt()
+                    )
                 }
-                setOnCompletionListener {
-                    progressJob?.cancel()
+
+                // Wait briefly so AudioTrack drains the final buffered frames before marking complete
+                if (isActive && !isStreamPaused) {
+                    delay(120L)
                     _playbackState.value = _playbackState.value.copy(
                         isPlaying = false,
                         isPaused = false,
                         progress = 1f,
-                        currentPositionMs = duration
+                        currentPositionMs = durationMs
                     )
                 }
-                start()
+            } catch (_: CancellationException) {
+                // Normal stop/interruption
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed streaming WAV via AudioTrack", e)
+            } finally {
+                releaseTrackAndFocus(track)
             }
-            mediaPlayer = player
+        }
+    }
 
+    /**
+     * Progressive real-time PCM streaming session (Phonon / xn-ptts pattern) so the first
+     * synthesized clause starts speaking immediately while later clauses synthesize.
+     */
+    inner class PcmStreamSession(
+        private val sampleRate: Int,
+        private val engineLabel: String,
+        speed: Float
+    ) {
+        private var track: AudioTrack? = null
+        private var bytesWrittenTotal = 0
+
+        init {
+            stop()
+            currentSpeed = speed.coerceIn(0.6f, 1.6f)
+            requestAudioFocus()
+            track = createStreamingAudioTrack(
+                sampleRate = sampleRate,
+                channelCount = 1,
+                audioFormat = AudioFormat.ENCODING_PCM_16BIT,
+                speed = currentSpeed
+            ).also {
+                audioTrack = it
+                it.play()
+            }
             _playbackState.value = PlaybackUiState(
                 isPlaying = true,
                 isPaused = false,
-                progress = 0f,
+                progress = 0.08f,
                 currentPositionMs = 0,
-                durationMs = max(1, player.duration),
-                waveformBars = bars,
+                durationMs = 0,
+                waveformBars = defaultWaveformBars(),
                 activeEngineLabel = engineLabel
             )
-            startProgressTicker()
+        }
+
+        suspend fun writePcm16Clause(pcm16Bytes: ByteArray) = withContext(Dispatchers.IO) {
+            val activeTrack = track ?: return@withContext
+            if (pcm16Bytes.isEmpty()) return@withContext
+
+            val clauseBars = extractWaveformFromPcm16(pcm16Bytes, 0, pcm16Bytes.size)
+            val chunkSize = WavPcmUtils.frameAlignedChunkSize(sampleRate, 1, 16)
+            var offset = 0
+            while (offset < pcm16Bytes.size && coroutineContextIsActive()) {
+                while (isStreamPaused && coroutineContextIsActive()) {
+                    delay(40L)
+                }
+                if (!coroutineContextIsActive()) break
+
+                val toWrite = min(chunkSize, pcm16Bytes.size - offset)
+                val written = activeTrack.write(pcm16Bytes, offset, toWrite, AudioTrack.WRITE_BLOCKING)
+                if (written < 0) break
+                offset += written
+                bytesWrittenTotal += written
+
+                val playedMs = ((bytesWrittenTotal / (sampleRate * 2f)) * 1000f).toInt()
+                _playbackState.value = _playbackState.value.copy(
+                    isPlaying = !isStreamPaused,
+                    isPaused = isStreamPaused,
+                    currentPositionMs = playedMs,
+                    durationMs = max(playedMs, _playbackState.value.durationMs),
+                    progress = 0.5f,
+                    waveformBars = clauseBars
+                )
+            }
+        }
+
+        suspend fun complete() {
+            val totalMs = ((bytesWrittenTotal / (sampleRate * 2f)) * 1000f).toInt().coerceAtLeast(1)
+            delay(120L)
+            _playbackState.value = _playbackState.value.copy(
+                isPlaying = false,
+                isPaused = false,
+                progress = 1f,
+                currentPositionMs = totalMs,
+                durationMs = totalMs
+            )
+            close()
+        }
+
+        fun close() {
+            releaseTrackAndFocus(track)
+            track = null
+        }
+
+        private suspend fun coroutineContextIsActive(): Boolean {
+            return kotlinx.coroutines.currentCoroutineContext()[Job]?.isActive != false && audioTrack === track
+        }
+    }
+
+    fun startPcmStream(sampleRate: Int, engineLabel: String, speed: Float): PcmStreamSession {
+        return PcmStreamSession(sampleRate = sampleRate, engineLabel = engineLabel, speed = speed)
+    }
+
+    private fun createStreamingAudioTrack(
+        sampleRate: Int,
+        channelCount: Int,
+        audioFormat: Int,
+        speed: Float
+    ): AudioTrack {
+        val channelMask = if (channelCount >= 2) {
+            AudioFormat.CHANNEL_OUT_STEREO
+        } else {
+            AudioFormat.CHANNEL_OUT_MONO
+        }
+        val minBuf = AudioTrack.getMinBufferSize(sampleRate, channelMask, audioFormat)
+        val bufferSize = max(minBuf * 2, 16_384)
+
+        val track = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(audioFormat)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(channelMask)
+                    .build()
+            )
+            .setBufferSizeInBytes(bufferSize)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+
+        applyPlaybackSpeed(track, speed)
+        return track
+    }
+
+    private fun applyPlaybackSpeed(track: AudioTrack, speed: Float) {
+        val clamped = speed.coerceIn(0.6f, 1.6f)
+        if (abs(clamped - 1.0f) < 0.02f) return
+        try {
+            track.playbackParams = PlaybackParams().setSpeed(clamped)
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to play WAV audio", e)
-            stop()
-            throw e
+            Log.w(TAG, "Unable to apply AudioTrack playback speed $clamped; continuing at 1.0x", e)
+        }
+    }
+
+    private fun requestAudioFocus() {
+        val am = audioManager ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .build()
+                audioFocusRequest = req
+                am.requestAudioFocus(req)
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Audio focus request skipped", e)
+        }
+    }
+
+    private fun releaseTrackAndFocus(track: AudioTrack?) {
+        if (track != null) {
+            try {
+                if (track.playState == AudioTrack.PLAYSTATE_PLAYING || track.playState == AudioTrack.PLAYSTATE_PAUSED) {
+                    track.pause()
+                    track.flush()
+                }
+            } catch (_: Exception) {
+            }
+            try {
+                track.release()
+            } catch (_: Exception) {
+            }
+            if (audioTrack === track) {
+                audioTrack = null
+            }
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
+                audioFocusRequest = null
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -346,59 +607,50 @@ class PersianAudioPlayer(
     }
 
     fun pause() {
-        val player = mediaPlayer ?: return
-        if (player.isPlaying) {
-            player.pause()
-            progressJob?.cancel()
-            _playbackState.value = _playbackState.value.copy(
-                isPlaying = false,
-                isPaused = true
-            )
+        val track = audioTrack ?: return
+        try {
+            if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                isStreamPaused = true
+                track.pause()
+                _playbackState.value = _playbackState.value.copy(
+                    isPlaying = false,
+                    isPaused = true
+                )
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to pause AudioTrack", e)
         }
     }
 
     fun resume() {
-        val player = mediaPlayer ?: return
-        if (!player.isPlaying) {
-            try {
-                player.playbackParams = PlaybackParams().setSpeed(currentSpeed)
-            } catch (_: Exception) {
+        val track = audioTrack ?: return
+        try {
+            if (isStreamPaused || track.playState == AudioTrack.PLAYSTATE_PAUSED) {
+                isStreamPaused = false
+                applyPlaybackSpeed(track, currentSpeed)
+                track.play()
+                _playbackState.value = _playbackState.value.copy(
+                    isPlaying = true,
+                    isPaused = false
+                )
             }
-            player.start()
-            _playbackState.value = _playbackState.value.copy(
-                isPlaying = true,
-                isPaused = false
-            )
-            startProgressTicker()
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to resume AudioTrack", e)
         }
     }
 
     fun updateSpeed(speed: Float) {
         currentSpeed = speed.coerceIn(0.6f, 1.6f)
-        val player = mediaPlayer
-        if (player != null && player.isPlaying) {
-            try {
-                player.playbackParams = PlaybackParams().setSpeed(currentSpeed)
-            } catch (e: Exception) {
-                Log.w(TAG, "Unable to update live speed", e)
-            }
-        }
+        audioTrack?.let { applyPlaybackSpeed(it, currentSpeed) }
     }
 
     fun stop() {
-        progressJob?.cancel()
-        progressJob = null
-        try {
-            mediaPlayer?.stop()
-        } catch (_: Exception) {
-        }
-        try {
-            mediaPlayer?.release()
-        } catch (_: Exception) {
-        }
-        mediaPlayer = null
-        tempAudioFile?.delete()
-        tempAudioFile = null
+        isStreamPaused = false
+        streamJob?.cancel()
+        streamJob = null
+        val track = audioTrack
+        audioTrack = null
+        releaseTrackAndFocus(track)
 
         onDeviceTts?.stop()
 
@@ -417,26 +669,5 @@ class PersianAudioPlayer(
         } catch (_: Exception) {
         }
         onDeviceTts = null
-    }
-
-    private fun startProgressTicker() {
-        progressJob?.cancel()
-        progressJob = scope.launch(Dispatchers.Main) {
-            while (isActive) {
-                val player = mediaPlayer ?: break
-                if (player.isPlaying) {
-                    val dur = max(1, player.duration)
-                    val pos = player.currentPosition.coerceIn(0, dur)
-                    _playbackState.value = _playbackState.value.copy(
-                        isPlaying = true,
-                        isPaused = false,
-                        currentPositionMs = pos,
-                        durationMs = dur,
-                        progress = (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
-                    )
-                }
-                delay(60L)
-            }
-        }
     }
 }

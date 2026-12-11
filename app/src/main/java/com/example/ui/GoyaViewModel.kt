@@ -14,6 +14,7 @@ import com.example.data.CacheStats
 import com.example.data.OfflineAudioCache
 import com.example.data.PreferencesRepository
 import com.example.model.AccessibilitySettings
+import com.example.model.AiProviderRoute
 import com.example.model.AppTab
 import com.example.model.GoyaCatalog
 import com.example.model.OfflinePackProgress
@@ -77,6 +78,7 @@ class GoyaViewModel(application: Application) : AndroidViewModel(application) {
     val activeDeviceEngineName: StateFlow<String?> = audioPlayer.activeDeviceEngineName
     val isOnline: StateFlow<Boolean> = networkMonitor.isOnline
     val tinyAvaModelState: StateFlow<TinyAvaModelState> = tinyAvaModelManager.state
+    val isPerplexityConfigured: Boolean = aiRepository.isPerplexityConfigured
 
     private val _currentTab = MutableStateFlow(AppTab.SPEAK)
     val currentTab: StateFlow<AppTab> = _currentTab.asStateFlow()
@@ -408,14 +410,26 @@ class GoyaViewModel(application: Application) : AndroidViewModel(application) {
         forceAutoAid: Boolean
     ): Boolean {
         if (!tinyAvaEngine.isAvailable()) return false
+        var streamSession: PersianAudioPlayer.PcmStreamSession? = null
         return try {
             _synthesisState.value = SynthesisUiState.Loading
             if (forceAutoAid) fetchReadingAid(text)
-            val wavBytes = tinyAvaEngine.synthesizeToWav(
+            val wavBytes = tinyAvaEngine.synthesizeStreaming(
                 text = text,
                 voiceId = voiceId,
                 speed = speed
-            )
+            ) { clausePcm, sampleRate, _ ->
+                if (streamSession == null) {
+                    streamSession = audioPlayer.startPcmStream(
+                        sampleRate = sampleRate,
+                        engineLabel = "Tiny-Ava Stream • $voiceName",
+                        speed = 1.0f // Speed already applied by Tiny-Ava neural duration predictor
+                    )
+                    _synthesisState.value = SynthesisUiState.Ready("Tiny-Ava v2 Offline (Streaming)")
+                }
+                streamSession?.writePcm16Clause(clausePcm)
+            }
+            streamSession?.complete()
             val durationMs = audioPlayer.estimateWavDurationMs(wavBytes)
             offlineCache.saveAudio(
                 text = text,
@@ -427,17 +441,13 @@ class GoyaViewModel(application: Application) : AndroidViewModel(application) {
                 durationMs = durationMs
             )
             refreshOfflineCacheState()
-
-            audioPlayer.playWavBytes(
-                wavBytes = wavBytes,
-                speed = 1.0f,
-                engineLabel = "Tiny-Ava Offline • $voiceName"
-            )
             _synthesisState.value = SynthesisUiState.Ready("Tiny-Ava v2 Offline (ONNX)")
             true
         } catch (e: CancellationException) {
+            streamSession?.close()
             throw e
         } catch (e: Exception) {
+            streamSession?.close()
             Log.e(TAG, "Tiny-Ava ONNX synthesis failed", e)
             false
         }
@@ -744,29 +754,37 @@ class GoyaViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
-            if (!isOnline.value) {
+            if (!isOnline.value || settings.value.aiProviderRoute == AiProviderRoute.OFFLINE_ONLY) {
                 _readingAidState.value = ReadingAidUiState.Success(
                     PersianOfflinePhonetics.buildOfflineReadingAid(cleaned)
+                        .copy(providerUsed = "آفلاین (۰ توکن)")
                 )
                 return@launch
             }
 
             _readingAidState.value = ReadingAidUiState.Loading
             try {
-                val info = aiRepository.generateReadingAid(cleaned)
+                val info = aiRepository.generateReadingAid(
+                    persianText = cleaned,
+                    route = settings.value.aiProviderRoute,
+                    perplexityModelId = settings.value.perplexityModelId,
+                    tokenSaverMode = settings.value.tokenSaverMode
+                )
                 offlineCache.saveReadingAid(cleaned, info)
                 _readingAidState.value = ReadingAidUiState.Success(info)
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Reading aid timed out", e)
                 _readingAidState.value = ReadingAidUiState.Success(
                     PersianOfflinePhonetics.buildOfflineReadingAid(cleaned)
+                        .copy(providerUsed = "تلفظ محلی (آفلاین)")
                 )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Reading aid failed", e)
-                _readingAidState.value = ReadingAidUiState.Error(
-                    e.localizedMessage ?: "Failed to generate reading aid."
+                _readingAidState.value = ReadingAidUiState.Success(
+                    PersianOfflinePhonetics.buildOfflineReadingAid(cleaned)
+                        .copy(providerUsed = "تلفظ محلی (جایگزین خطا)")
                 )
             }
         }
@@ -778,32 +796,55 @@ class GoyaViewModel(application: Application) : AndroidViewModel(application) {
             _synthesisState.value = SynthesisUiState.Error("Enter text in English or Persian first.")
             return
         }
-        if (!isOnline.value) {
-            _synthesisState.value = SynthesisUiState.Error(
-                "تبدیل هوشمند متن نیاز به اینترنت دارد، اما می‌توانید متن فارسی را مستقیماً به صورت آفلاین بشنوید."
-            )
-            return
-        }
         viewModelScope.launch {
+            val cachedTransform = offlineCache.findTextTransform(current, simplify)
+            if (cachedTransform != null) {
+                _inputText.value = cachedTransform
+                _synthesisState.value = SynthesisUiState.Ready("کش هوشمند (۰ توکن)")
+                if (settings.value.autoReadingAid) {
+                    fetchReadingAid(cachedTransform)
+                }
+                return@launch
+            }
+
+            if (!isOnline.value) {
+                _synthesisState.value = SynthesisUiState.Error(
+                    "تبدیل هوشمند متن نیاز به اینترنت دارد، اما می‌توانید متن فارسی را مستقیماً به صورت آفلاین بشنوید."
+                )
+                return@launch
+            }
+
+            if (settings.value.aiProviderRoute == AiProviderRoute.OFFLINE_ONLY) {
+                _synthesisState.value = SynthesisUiState.Error(
+                    "مسیر هوش مصنوعی روی «فقط آفلاین (۰ توکن)» است. برای تبدیل متن، مسیر هوشمند یا Perplexity/Gemini را در تنظیمات باز کنید."
+                )
+                return@launch
+            }
+
             _isTransformingText.value = true
             try {
-                val transformed = aiRepository.transformInputToAccessiblePersian(
+                val result = aiRepository.transformInputToAccessiblePersian(
                     inputText = current,
-                    simplifyForAccessibility = simplify
+                    simplifyForAccessibility = simplify,
+                    route = settings.value.aiProviderRoute,
+                    perplexityModelId = settings.value.perplexityModelId,
+                    tokenSaverMode = settings.value.tokenSaverMode
                 )
-                _inputText.value = transformed
+                offlineCache.saveTextTransform(current, simplify, result.persianText)
+                _inputText.value = result.persianText
+                _synthesisState.value = SynthesisUiState.Ready("تبدیل با ${result.providerUsed}")
                 if (settings.value.autoReadingAid) {
-                    fetchReadingAid(transformed)
+                    fetchReadingAid(result.persianText)
                 }
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Persian rewrite timed out", e)
-                _synthesisState.value = SynthesisUiState.Error("Text adaptation timed out. Please try again.")
+                _synthesisState.value = SynthesisUiState.Error("زمان پاسخ‌گویی به پایان رسید. دوباره تلاش کنید یا مسیر Perplexity را انتخاب کنید.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Persian rewrite failed", e)
                 _synthesisState.value = SynthesisUiState.Error(
-                    e.localizedMessage ?: "Could not adapt text to Persian."
+                    e.localizedMessage ?: "محدودیت توکن یا خطا در تبدیل متن. در صورت نیاز کلید Perplexity را در Secrets تنظیم کنید."
                 )
             } finally {
                 _isTransformingText.value = false
@@ -872,6 +913,18 @@ class GoyaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setEngineMode(mode: TtsEngineMode) {
         viewModelScope.launch { preferencesRepository.setEngineMode(mode) }
+    }
+
+    fun setAiProviderRoute(route: AiProviderRoute) {
+        viewModelScope.launch { preferencesRepository.setAiProviderRoute(route) }
+    }
+
+    fun setPerplexityModelId(modelId: String) {
+        viewModelScope.launch { preferencesRepository.setPerplexityModelId(modelId) }
+    }
+
+    fun setTokenSaverMode(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.setTokenSaverMode(enabled) }
     }
 
     override fun onCleared() {
